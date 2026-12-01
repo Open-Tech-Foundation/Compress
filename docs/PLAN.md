@@ -1,0 +1,144 @@
+# otf-compress — Plan
+
+**Status:** Draft · 2026-12-01
+
+---
+
+## 1. Why this project exists
+
+Compression is needed across the OTF projects, and today it is either inside
+Pixels or an external crate:
+
+| Project | Needs | Today |
+|---|---|---|
+| Pixels | Deflate/zlib (PNG, TIFF), LZW (GIF, TIFF), PackBits (TIFF), Brotli (JPEG XL `brob` boxes) | `otf-pixels-compress` |
+| otf-fonts | zlib (WOFF), Brotli (WOFF2) | Nothing |
+| PDF | Flate, LZW, RunLength filters | `flate2` |
+| ES-Runtime | gzip/deflate, Brotli, Zstandard (HTTP, `CompressionStream`, archives) | `brotli` and other crates |
+
+A fonts crate depending on `otf-pixels-compress` would be wrong, and four
+projects should not keep four answers. This is Pixels ADR-0012's "move it out on
+the third consumer" rule, applied across projects.
+
+The repository is general-purpose: anyone can use it, not just OTF projects.
+
+---
+
+## 2. Scope
+
+### In scope
+- Lossless general-purpose compression formats and their framing (§4).
+- The checksums those formats carry (CRC32, Adler-32, XXH64), because a decoder
+  must verify them.
+- One-shot and streaming APIs.
+
+### Out of scope
+
+| Not here | Belongs to |
+|---|---|
+| Image codecs, even when PDF or TIFF use them: CCITT fax, JBIG2, JPEG, JPEG 2000 | Pixels codecs |
+| Text encodings: ASCIIHex, ASCII85, base64 | The project that uses them (PDF, ES-Runtime) |
+| Colour quantization (`quantize.rs` in `otf-pixels-compress`) | Stays in Pixels |
+| Archive containers: zip, tar | ES-Runtime (uses this crate for the compression inside) |
+| Cryptographic hashes | Crypto libraries |
+
+---
+
+## 3. Principles
+
+**P1 — No dependencies.** Not even dev-dependencies in shipped crates; reference
+tools are used from the test harness only.
+
+**P2 — Hostile input is normal.** `#![forbid(unsafe_code)]`. Every decoder takes
+an output limit. Malformed, truncated or oversized input is an `Error`, never a
+panic, never unbounded memory.
+
+**P3 — Verified, not trusted.** Every format is round-tripped against its
+reference tool and checked on that tool's test vectors. Every decoder has a fuzz
+target.
+
+**P4 — Streaming where the format allows.** Decode in chunks with bounded memory.
+One-shot helpers sit on top.
+
+**P5 — Feature per format.** One crate, `otf-compress`. Each format is a Cargo
+feature, so a user of zlib does not compile Brotli's 122 KB dictionary.
+
+**P6 — Stable API.** Format modules (`deflate`, `gzip`, `lzw`, `brotli`, `zstd`,
+…) share the same shape: `decompress(data, limit)`, a streaming decoder, and for
+formats with an encoder, `compress(data, level)`.
+
+**P7 — Performance is measured.** Benchmarks against zlib, `brotli` and `zstd`
+from the first release of each format; the gap is recorded, not guessed.
+
+---
+
+## 4. Phases
+
+Each phase ends with a release that a consumer can adopt.
+
+### C0 — Move from `otf-pixels-compress`
+Move deflate, zlib, LZW and the checksums with their tests and the inflate fuzz
+target. Keep the current API names working.
+
+**Done when**
+- `otf-compress` 0.1.0 passes every test the old crate had.
+- Pixels' PNG, GIF and TIFF codecs use `otf-compress`; their tests pass unchanged.
+- `otf-pixels-compress` becomes a thin re-export (plus `quantize`) for one
+  release, then is retired (Q-02).
+
+### C1 — gzip and PackBits
+gzip framing (RFC 1952, multi-member) over the existing deflate. PackBits
+(TIFF) and PDF RunLength.
+
+**Done when** output decodes with `gzip`, and `gzip` output decodes here,
+including multi-member files and every header flag.
+
+### C2 — Brotli decode
+RFC 7932: prefix codes, context modelling, distances and window, the static
+dictionary (122,784 bytes) and its 121 transforms, every meta-block type.
+
+**Done when**
+- The reference test vectors decode exactly.
+- Output of the `brotli` tool at every quality (0–11) and window size decodes exactly.
+- Truncated and corrupt input is an error; a fuzz target runs in CI.
+- **Unlocks:** WOFF2 in otf-fonts, `brob` boxes in Pixels JPEG XL.
+
+### C3 — Zstandard decode
+RFC 8878: frames, FSE and Huffman tables, sequences, XXH64 checksums,
+dictionaries.
+
+**Done when** output of the `zstd` tool at every level, including long-distance
+mode, decodes exactly, and the reference test vectors pass.
+**Unlocks:** HTTP `zstd` in ES-Runtime, zstd in TIFF and zip.
+
+### C4 — Brotli encode
+For ES-Runtime HTTP responses. Output decodes with the `brotli` tool; size and
+speed against it are recorded.
+
+### C5 — Zstandard encode
+Same gates as C4, against the `zstd` tool.
+
+### Later, on demand
+LZMA / xz, bzip2 — when ES-Runtime's archives need them.
+
+---
+
+## 5. Adoption by consumers
+
+| Consumer | Switches after | What changes |
+|---|---|---|
+| Pixels | C0 | Codecs depend on `otf-compress` |
+| otf-fonts | C2 | WOFF and WOFF2 decoding |
+| PDF | C1 | Replace `flate2`, own LZW and RunLength filters |
+| ES-Runtime | C1–C5 | Replace external crates one format at a time, each switch benchmarked |
+
+---
+
+## 6. Open questions
+
+| # | Question | Recommendation |
+|---|---|---|
+| Q-01 | MSRV | 1.85, the lowest of its consumers (Pixels) |
+| Q-02 | How long `otf-pixels-compress` stays as a re-export | One Pixels release, then deprecate |
+| Q-03 | `no_std` + `alloc` support | Design for it, ship it later if a consumer asks |
+| Q-04 | The Brotli dictionary comes from google/brotli (MIT) and RFC 7932 | Embed it as data with its licence note in `NOTICE` |
