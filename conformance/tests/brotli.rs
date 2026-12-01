@@ -1,5 +1,7 @@
-//! Brotli decoding: Google's test vectors, and the reference encoder at every
-//! quality (0–11) and every RFC 7932 window (10–24).
+//! Brotli: decoding Google's test vectors and the reference encoder's output
+//! at every quality (0–11) and RFC 7932 window (10–24); encoding byte for
+//! byte as Dropbox's encoder does given the same settings, which shows our
+//! wrapper passes them through.
 //!
 //! The vectors come from `fetch-vectors.sh`; without them this fails rather
 //! than passing vacuously.
@@ -151,4 +153,102 @@ fn large_window_streams_are_refused() {
     );
     let error = brotli::decompress(&packed, 1 << 20).unwrap_err();
     assert!(error.detail().contains("window bits"), "{error}");
+}
+
+fn reference_whole(data: &[u8], quality: u8, window_bits: u8) -> Vec<u8> {
+    use ::brotli::enc::encode::{
+        BrotliEncoderOperation, BrotliEncoderParameter, BrotliEncoderStateStruct,
+    };
+
+    let mut state = BrotliEncoderStateStruct::new(::brotli::enc::StandardAlloc::default());
+    state.set_parameter(
+        BrotliEncoderParameter::BROTLI_PARAM_QUALITY,
+        u32::from(quality),
+    );
+    state.set_parameter(
+        BrotliEncoderParameter::BROTLI_PARAM_LGWIN,
+        u32::from(window_bits),
+    );
+    state.set_parameter(
+        BrotliEncoderParameter::BROTLI_PARAM_SIZE_HINT,
+        data.len() as u32,
+    );
+    let mut out = Vec::new();
+    let mut buffer = vec![0_u8; 1 << 16];
+    for (operation, input) in [
+        (BrotliEncoderOperation::BROTLI_OPERATION_PROCESS, data),
+        (BrotliEncoderOperation::BROTLI_OPERATION_FINISH, &[][..]),
+    ] {
+        let mut available_in = input.len();
+        let mut offset = 0;
+        loop {
+            let mut available_out = buffer.len();
+            let mut written = 0;
+            let mut total = None;
+            assert!(state.compress_stream(
+                operation,
+                &mut available_in,
+                input,
+                &mut offset,
+                &mut available_out,
+                &mut buffer,
+                &mut written,
+                &mut total,
+                &mut |_, _, _, _| ()
+            ));
+            out.extend_from_slice(&buffer[..written]);
+            let done = match operation {
+                BrotliEncoderOperation::BROTLI_OPERATION_FINISH => state.is_finished(),
+                _ => available_in == 0 && !state.has_more_output(),
+            };
+            if done && written < buffer.len() {
+                break;
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn our_encoder_is_dropboxs_given_the_same_settings() {
+    use otf_compress::brotli::{Options, Quality};
+
+    let mut rng = Rng::new(0xB207_E7C0);
+    let text: Vec<u8> = include_str!("../src/lib.rs")
+        .bytes()
+        .cycle()
+        .take(80_000)
+        .collect();
+    let inputs = [
+        Vec::new(),
+        b"x".to_vec(),
+        text,
+        rng.bytes(50_000, 256),
+        rng.bytes(70_000, 4),
+    ];
+    for data in &inputs {
+        for quality in 0..=11 {
+            for window_bits in [10, 16, 22, 24] {
+                let options = Options {
+                    quality: Quality::new(quality).unwrap(),
+                    window_bits,
+                };
+                let ours = brotli::compress_with(data, &options).unwrap();
+                // Dropbox's encoder with its own standard allocator, given the
+                // whole input in one call and the same size hint, as ours is.
+                // (`BrotliCompress` reads in pieces, and at qualities 0–1
+                // Brotli's fast path encodes each piece as it comes, so its
+                // bytes depend on that chunking.)
+                let theirs = reference_whole(data, quality, window_bits);
+                assert!(
+                    ours == theirs,
+                    "{} bytes, quality {quality}, window {window_bits}",
+                    data.len()
+                );
+                let mut back = Vec::new();
+                ::brotli::BrotliDecompress(&mut &ours[..], &mut back).unwrap();
+                assert!(back == *data);
+            }
+        }
+    }
 }

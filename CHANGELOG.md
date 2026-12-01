@@ -57,6 +57,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   tool, the zstd golden files, and RFC 8878 Appendix A cell by cell. Huffman
   codes up to 12 bits are accepted, as libzstd does, though §4.2.1 says 11
   (the golden dictionary needs 12). Fuzz target `zstd_decode`.
+- C4: `brotli` encoding behind the opt-in `brotli-encode` feature, through
+  Dropbox's `brotli` with no `std`: `compress`, `compress_with` (quality 0–11,
+  window 10–24 bits) and a streaming `Encoder` with `flush`. Byte-identical to
+  Dropbox's encoder given the same settings, and decoded by the `brotli` tool at
+  every quality and window. Fuzz target `brotli_roundtrip`.
 - `Xxh64`, the 64-bit xxHash, beside `Crc32` and `Adler32`.
 
 ### Changed

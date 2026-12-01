@@ -40,11 +40,11 @@ env = { RUSTDOCFLAGS = "-D warnings" }
 # P5: every format is a feature, so every combination has to build, including
 # none of them.
 [tasks.features]
-run = "cargo clippy --all-targets --no-default-features && cargo clippy --all-targets --no-default-features --features deflate && cargo clippy --all-targets --no-default-features --features lzw && cargo clippy --all-targets --no-default-features --features gzip && cargo clippy --all-targets --no-default-features --features packbits && cargo clippy --all-targets --no-default-features --features runlength && cargo clippy --all-targets --no-default-features --features brotli && cargo clippy --all-targets --no-default-features --features zstd && cargo clippy --all-targets --no-default-features --features std"
+run = "cargo clippy --all-targets --no-default-features && cargo clippy --all-targets --no-default-features --features deflate && cargo clippy --all-targets --no-default-features --features lzw && cargo clippy --all-targets --no-default-features --features gzip && cargo clippy --all-targets --no-default-features --features packbits && cargo clippy --all-targets --no-default-features --features runlength && cargo clippy --all-targets --no-default-features --features brotli && cargo clippy --all-targets --no-default-features --features brotli-encode && cargo clippy --all-targets --no-default-features --features zstd && cargo clippy --all-targets --no-default-features --features std"
 
 # P7: the crate builds for a target with no `std` at all.
 [tasks.nostd]
-run = "rustup target add thumbv7em-none-eabi && cargo build --target thumbv7em-none-eabi --no-default-features && cargo build --target thumbv7em-none-eabi --features brotli"
+run = "rustup target add thumbv7em-none-eabi && cargo build --target thumbv7em-none-eabi --no-default-features && cargo build --target thumbv7em-none-eabi --features brotli-encode"
 
 # Conformance against other implementations: zlib, weezl, and the reference
 # crates each format adds. A separate crate, so its dependencies never reach

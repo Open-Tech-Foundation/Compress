@@ -13,7 +13,7 @@
 //!
 //! | Feature | Module | Format |
 //! | --- | --- | --- |
-//! | `brotli` *(not default)* | [`brotli`] | Brotli (RFC 7932), via Dropbox's crate |
+//! | `brotli`, `brotli-encode` *(not default)* | [`brotli`] | Brotli (RFC 7932), via Dropbox's crates |
 //! | `deflate` | [`deflate`](mod@deflate), [`zlib`] | Deflate (RFC 1951) and zlib (RFC 1950) |
 //! | `gzip` | [`gzip`] | gzip (RFC 1952), multi-member |
 //! | `lzw` | [`lzw`] | LZW in the GIF, TIFF and PDF dialects |

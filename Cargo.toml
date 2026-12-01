@@ -19,6 +19,9 @@ exclude = ["/fuzz", "/docs", "/scripts", "/.github", "/AGENTS.md", "/tasks.toml"
 # Dropbox's port of Google's Brotli decoder. Default features off: no `std`,
 # and `unsafe` stays forbidden (it is only enabled by their `unsafe` feature).
 brotli-decompressor = { version = "6.4", default-features = false, optional = true }
+# Dropbox's port of Google's Brotli encoder. Default features off: no `std`.
+# Its library code has no `unsafe` (only its CLI and C bindings, not built).
+brotli = { version = "9.1", default-features = false, optional = true }
 
 # P5: one feature per format. Checksums are always built.
 [features]
@@ -28,6 +31,9 @@ deflate = []
 # Brotli decoding (RFC 7932), through Dropbox's crate. Not default: it is
 # the one format with dependencies (P1).
 brotli = ["dep:brotli-decompressor"]
+# Brotli encoding as well, through Dropbox's encoder: a larger build, so a
+# separate feature for those who only decode (WOFF2, JPEG XL).
+brotli-encode = ["brotli", "dep:brotli"]
 # gzip (RFC 1952), multi-member, both directions.
 gzip = ["deflate"]
 # LZW in the GIF, TIFF and PDF dialects, both directions.

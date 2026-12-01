@@ -1,8 +1,9 @@
 //! Brotli (RFC 7932).
 //!
 //! The codec is Dropbox's pure-Rust port of Google's reference implementation
-//! (`brotli-decompressor`), with `unsafe` forbidden, under our API (P1): the
-//! output limit, streaming with bounded memory, and our [`Error`].
+//! (`brotli-decompressor`, and `brotli` for encoding with the `brotli-encode`
+//! feature), with no `unsafe`, under our API (P1): the output limit,
+//! streaming with bounded memory, and our [`Error`].
 //!
 //! Only RFC 7932 streams are accepted. The non-standard "large window"
 //! extension, which lets a stream demand a window of up to 1 GiB, is
@@ -20,7 +21,12 @@
 //! # }
 //! ```
 
+#[cfg(feature = "brotli-encode")]
+mod encode;
 mod heap;
+
+#[cfg(feature = "brotli-encode")]
+pub use encode::{Encoder, Options, Quality, compress, compress_with};
 
 use alloc::boxed::Box;
 use alloc::{format, string::String, vec, vec::Vec};

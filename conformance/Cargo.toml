@@ -8,7 +8,7 @@ publish = false
 edition = "2024"
 
 [dependencies]
-otf-compress = { path = "..", features = ["std", "brotli", "zstd"] }
+otf-compress = { path = "..", features = ["std", "brotli-encode", "zstd"] }
 # The reference zlib, in C, rather than flate2's default Rust backend.
 flate2 = { version = "1", default-features = false, features = ["zlib"] }
 # The LZW crate behind the `image`, `gif` and `tiff` crates.

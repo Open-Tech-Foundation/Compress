@@ -146,6 +146,9 @@ codes of 12 bits are accepted as libzstd accepts them, where §4.2.1 says 11.
 For ES-Runtime HTTP responses, through Dropbox's `brotli` (P1), qualities 0–11
 and every window size. Output decodes with the `brotli` tool; size and speed
 against it are recorded.
+✅ Done, behind `brotli-encode`: byte-identical to Dropbox's encoder given the
+same settings, decoded by the `brotli` tool at every quality and window (CI),
+streaming with `flush` for responses served as they are made.
 
 ### C5 — Zstandard encode
 Same gates as C4, against the `zstd` tool.
