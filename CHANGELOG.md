@@ -28,6 +28,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `tsr` tasks and CI: fmt, clippy, tests, docs, every feature combination, a
   `no_std` target build, MSRV 1.85 and fuzzing.
 
+- C1: `gzip` (RFC 1952): multi-member decoding with every header field
+  (FTEXT, FHCRC, FEXTRA, FNAME, FCOMMENT) parsed and verified, CRC-32 and
+  length checked per member, a streaming `Decoder` with bounded memory, and
+  `compress`/`compress_with` writing any header. Checked both ways against GNU
+  `gzip` and `flate2`.
+- C1: `packbits` (TIFF, Apple) and `runlength` (PDF `RunLengthDecode`), both
+  ways. Checked against libtiff and, byte for byte, against Ghostscript.
+- One module per format with the same shape (P6): `deflate`, `zlib`, `gzip`,
+  `lzw`, `packbits`, `runlength`, each with `decompress(data, limit)` and
+  `compress`, and a streaming `Decoder` where the format allows. The old root
+  names remain.
+- Fuzz targets `gzip_decode` and `rle_decode`.
+
 ### Changed
 
 - P1 allows one kind of dependency: a pure-Rust crate from a top-tier

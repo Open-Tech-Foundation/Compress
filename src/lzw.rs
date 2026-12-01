@@ -1,4 +1,4 @@
-//! LZW, in both the GIF and TIFF dialects.
+//! LZW, in the GIF dialect and the TIFF dialect, which PDF also uses.
 //!
 //! # One implementation, two dialects
 //!

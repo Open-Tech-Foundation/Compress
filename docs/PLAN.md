@@ -112,7 +112,9 @@ gzip framing (RFC 1952, multi-member) over the existing deflate. PackBits
 (TIFF) and PDF RunLength.
 
 **Done when** output decodes with `gzip`, and `gzip` output decodes here,
-including multi-member files and every header flag.
+including multi-member files and every header flag. ✅ Done: also checked
+against `flate2`; PackBits against libtiff, RunLength byte for byte against
+Ghostscript.
 
 ### C2 — Brotli decode
 RFC 7932, through Dropbox's `brotli-decompressor` (P1), wrapped in our API: the

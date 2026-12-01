@@ -29,3 +29,17 @@ path = "fuzz_targets/lzw_decode.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "gzip_decode"
+path = "fuzz_targets/gzip_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "rle_decode"
+path = "fuzz_targets/rle_decode.rs"
+test = false
+doc = false
+bench = false

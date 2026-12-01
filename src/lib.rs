@@ -6,13 +6,21 @@
 //!
 //! # Formats
 //!
-//! Each format is a Cargo feature, all on by default:
+//! Each format is a module and a Cargo feature, all on by default, and each
+//! module has the same shape: `decompress(data, limit)`, a streaming
+//! `Decoder` where the format allows one, and `compress`.
 //!
-//! | Feature | Items |
-//! | --- | --- |
-//! | `deflate` | [`deflate`], [`zlib_compress`], [`Level`], [`inflate_to`], [`zlib_decompress`], [`Inflater`], [`ZlibStream`] |
-//! | `lzw` | [`LzwEncoder`], [`LzwDecoder`], [`BitOrder`] |
-//! | *(always)* | [`Crc32`], [`Adler32`] |
+//! | Feature | Module | Format |
+//! | --- | --- | --- |
+//! | `deflate` | [`deflate`](mod@deflate), [`zlib`] | Deflate (RFC 1951) and zlib (RFC 1950) |
+//! | `gzip` | [`gzip`] | gzip (RFC 1952), multi-member |
+//! | `lzw` | [`lzw`] | LZW in the GIF, TIFF and PDF dialects |
+//! | `packbits` | [`packbits`] | PackBits (TIFF, Apple) |
+//! | `runlength` | [`runlength`] | PDF `RunLengthDecode` |
+//! | *(always)* | | [`Crc32`], [`Adler32`] |
+//!
+//! The names the crate had when it was `otf-pixels-compress`
+//! ([`zlib_compress`], [`Inflater`], [`LzwDecoder`], …) remain at the root.
 //!
 //! # Example
 //!
@@ -47,17 +55,28 @@ extern crate std;
 
 mod checksum;
 #[cfg(feature = "deflate")]
-mod deflate;
-#[cfg(feature = "deflate")]
-mod inflate;
+pub mod deflate;
+#[cfg(feature = "gzip")]
+pub mod gzip;
 #[cfg(feature = "lzw")]
-mod lzw;
+pub mod lzw;
+#[cfg(feature = "packbits")]
+pub mod packbits;
+#[cfg(any(feature = "packbits", feature = "runlength"))]
+mod rle;
+#[cfg(feature = "runlength")]
+pub mod runlength;
+#[cfg(feature = "deflate")]
+pub mod zlib;
 
 pub use checksum::{Adler32, Crc32};
+// The names `otf-pixels-compress` used, kept working (C0).
 #[cfg(feature = "deflate")]
-pub use deflate::{Level, deflate, zlib_compress};
+pub use deflate::Level;
 #[cfg(feature = "deflate")]
-pub use inflate::{Inflater, ZlibStream, inflate_to, zlib_decompress};
+pub use deflate::encode::{deflate, zlib_compress};
+#[cfg(feature = "deflate")]
+pub use deflate::inflate::{Inflater, ZlibStream, inflate_to, zlib_decompress};
 #[cfg(feature = "lzw")]
 pub use lzw::{BitOrder, LzwDecoder, LzwEncoder};
 

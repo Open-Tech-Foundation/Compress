@@ -379,7 +379,7 @@ pub fn zlib_compress(data: &[u8], level: Level) -> Result<Vec<u8>> {
 )]
 mod tests {
     use super::*;
-    use crate::inflate::{inflate_to, zlib_decompress};
+    use crate::deflate::inflate::{inflate_to, zlib_decompress};
 
     /// Payloads that exercise different compressor behaviour.
     fn corpus() -> Vec<(&'static str, Vec<u8>)> {

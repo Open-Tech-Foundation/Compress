@@ -547,7 +547,7 @@ impl Inflater {
 
     /// Take back compressed bytes that were fed in but are not part of the
     /// DEFLATE stream — for zlib, that is the Adler-32 trailer.
-    fn drain_unconsumed_input(&mut self) -> Vec<u8> {
+    pub(crate) fn drain_unconsumed_input(&mut self) -> Vec<u8> {
         self.reader.drain_unconsumed()
     }
 

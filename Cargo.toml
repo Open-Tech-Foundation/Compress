@@ -17,11 +17,17 @@ exclude = ["/fuzz", "/docs", "/scripts", "/.github", "/AGENTS.md", "/tasks.toml"
 
 # P5: one feature per format. Checksums are always built.
 [features]
-default = ["deflate", "lzw"]
+default = ["deflate", "gzip", "lzw", "packbits", "runlength"]
 # Deflate (RFC 1951) and zlib (RFC 1950), both directions.
 deflate = []
+# gzip (RFC 1952), multi-member, both directions.
+gzip = ["deflate"]
 # LZW in the GIF, TIFF and PDF dialects, both directions.
 lzw = []
+# PackBits (TIFF, Apple), both directions.
+packbits = []
+# PDF's RunLengthDecode filter (ISO 32000-1 §7.4.5), both directions.
+runlength = []
 # Conveniences for `std` users only (P7); no format needs it.
 std = []
 
