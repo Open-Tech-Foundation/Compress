@@ -125,6 +125,9 @@ output limit, streaming with bounded memory, our `Error`.
 - Output of the `brotli` tool at every quality (0–11) and window size decodes exactly.
 - Truncated and corrupt input is an error; a fuzz target runs in CI.
 - **Unlocks:** WOFF2 in otf-fonts, `brob` boxes in Pixels JPEG XL.
+- ✅ Done: Google's v1.2.0 test vectors, every quality and window through the
+  reference encoder, and the `brotli` tool (in CI). Large-window streams,
+  outside RFC 7932, are refused so input cannot demand a 1 GiB window.
 
 ### C3 — Zstandard decode
 RFC 8878: frames, FSE and Huffman tables, sequences, XXH64 checksums,

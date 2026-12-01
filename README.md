@@ -29,8 +29,9 @@ assert_eq!(unpacked, data);
 let checksum = Crc32::of(data);
 ```
 
-Each format is a module and a Cargo feature, all on by default: `deflate`
-(and `zlib`), `gzip`, `lzw`, `packbits`, `runlength`. Every module has the
+Each format is a module and a Cargo feature: `deflate` (and `zlib`), `gzip`,
+`lzw`, `packbits`, `runlength` are on by default; `brotli` is opt-in because it
+is the one format with dependencies. Every module has the
 same shape: `decompress(data, limit)`, a streaming `Decoder` with `push` and
 `finish` where the format allows, and `compress`. The checksums (`Crc32`, `Adler32`) are always built.
 `std` is optional and adds no format. The names from `otf-pixels-compress`
@@ -45,6 +46,7 @@ same shape: `decompress(data, limit)`, a streaming `Decoder` with `push` and
 | LZW | libtiff byte for byte; Ghostscript (PDF) and `weezl`, both ways |
 | PackBits | libtiff, both ways |
 | RunLength | Ghostscript, byte for byte |
+| Brotli | Google's test vectors; the `brotli` tool at every quality and window |
 
 ## Development
 

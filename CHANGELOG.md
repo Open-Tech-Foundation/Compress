@@ -41,6 +41,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   names remain.
 - Fuzz targets `gzip_decode` and `rle_decode`.
 
+- C2: `brotli` decoding (RFC 7932), behind the opt-in `brotli` feature, through
+  Dropbox's `brotli-decompressor` with `unsafe` off and no `std`, under our API:
+  output limit, streaming `Decoder`, our `Error`. Non-standard large-window
+  streams are refused. Checked against Google's test vectors (fetched and
+  hash-verified by `conformance/fetch-vectors.sh`), the reference encoder at
+  every quality and window, and the `brotli` tool. Fuzz target
+  `brotli_decode`.
+
 ### Changed
 
 - P1 allows one kind of dependency: a pure-Rust crate from a top-tier

@@ -21,15 +21,15 @@ run = "cargo clippy --all-targets --all-features"
 
 # Includes the reference comparisons: zlib needs `python3`, LZW and PackBits
 # need Pillow with libtiff, LZW and RunLength need Ghostscript, gzip needs GNU
-# gzip. A missing tool is a failure here, not a skip.
+# gzip, Brotli needs Google's `brotli` tool. A missing tool is a failure here, not a skip.
 [tasks.test]
-run = "cargo test --lib --tests"
+run = "cargo test --all-features --lib --tests"
 env = { OTF_REQUIRE_REFERENCE = "1" }
 
 # `--all-targets` skips doctests, and the crate-level example is part of the
 # documented contract.
 [tasks."test:doc"]
-run = "cargo test --doc"
+run = "cargo test --all-features --doc"
 
 # `missing_docs = "deny"` fails an undocumented public item; this also catches
 # broken intra-doc links.
@@ -40,17 +40,17 @@ env = { RUSTDOCFLAGS = "-D warnings" }
 # P5: every format is a feature, so every combination has to build, including
 # none of them.
 [tasks.features]
-run = "cargo clippy --all-targets --no-default-features && cargo clippy --all-targets --no-default-features --features deflate && cargo clippy --all-targets --no-default-features --features lzw && cargo clippy --all-targets --no-default-features --features gzip && cargo clippy --all-targets --no-default-features --features packbits && cargo clippy --all-targets --no-default-features --features runlength && cargo clippy --all-targets --no-default-features --features std"
+run = "cargo clippy --all-targets --no-default-features && cargo clippy --all-targets --no-default-features --features deflate && cargo clippy --all-targets --no-default-features --features lzw && cargo clippy --all-targets --no-default-features --features gzip && cargo clippy --all-targets --no-default-features --features packbits && cargo clippy --all-targets --no-default-features --features runlength && cargo clippy --all-targets --no-default-features --features brotli && cargo clippy --all-targets --no-default-features --features std"
 
 # P7: the crate builds for a target with no `std` at all.
 [tasks.nostd]
-run = "rustup target add thumbv7em-none-eabi && cargo build --target thumbv7em-none-eabi --no-default-features && cargo build --target thumbv7em-none-eabi"
+run = "rustup target add thumbv7em-none-eabi && cargo build --target thumbv7em-none-eabi --no-default-features && cargo build --target thumbv7em-none-eabi --features brotli"
 
 # Conformance against other implementations: zlib, weezl, and the reference
 # crates each format adds. A separate crate, so its dependencies never reach
 # a user (P1). Needs a C compiler for the C libraries it binds.
 [tasks.conformance]
-run = "cd conformance && cargo test --release"
+run = "./conformance/fetch-vectors.sh && cargo test --release --manifest-path conformance/Cargo.toml"
 
 # The declared `rust-version` is a promise about consuming the library.
 [tasks.msrv]

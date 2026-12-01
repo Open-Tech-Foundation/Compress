@@ -9,7 +9,7 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-otf-compress = { path = ".." }
+otf-compress = { path = "..", features = ["brotli"] }
 
 # The fuzz crate is deliberately outside the package: it needs nightly and
 # pulls in libfuzzer, neither of which should burden an ordinary build (P1).
@@ -40,6 +40,13 @@ bench = false
 [[bin]]
 name = "rle_decode"
 path = "fuzz_targets/rle_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "brotli_decode"
+path = "fuzz_targets/brotli_decode.rs"
 test = false
 doc = false
 bench = false

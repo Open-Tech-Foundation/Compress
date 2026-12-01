@@ -6,12 +6,14 @@
 //!
 //! # Formats
 //!
-//! Each format is a module and a Cargo feature, all on by default, and each
+//! Each format is a module and a Cargo feature, all on by default except
+//! Brotli, the one with dependencies (see P1 in the plan), and each
 //! module has the same shape: `decompress(data, limit)`, a streaming
 //! `Decoder` where the format allows one, and `compress`.
 //!
 //! | Feature | Module | Format |
 //! | --- | --- | --- |
+//! | `brotli` *(not default)* | [`brotli`] | Brotli (RFC 7932), via Dropbox's crate |
 //! | `deflate` | [`deflate`](mod@deflate), [`zlib`] | Deflate (RFC 1951) and zlib (RFC 1950) |
 //! | `gzip` | [`gzip`] | gzip (RFC 1952), multi-member |
 //! | `lzw` | [`lzw`] | LZW in the GIF, TIFF and PDF dialects |
@@ -53,6 +55,8 @@ extern crate alloc;
 #[cfg(any(feature = "std", test))]
 extern crate std;
 
+#[cfg(feature = "brotli")]
+pub mod brotli;
 mod checksum;
 #[cfg(feature = "deflate")]
 pub mod deflate;

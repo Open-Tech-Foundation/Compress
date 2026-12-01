@@ -8,11 +8,15 @@ publish = false
 edition = "2024"
 
 [dependencies]
-otf-compress = { path = "..", features = ["std"] }
+otf-compress = { path = "..", features = ["std", "brotli"] }
 # The reference zlib, in C, rather than flate2's default Rust backend.
 flate2 = { version = "1", default-features = false, features = ["zlib"] }
 # The LZW crate behind the `image`, `gif` and `tiff` crates.
 weezl = "0.1"
+# Dropbox's port of Google's Brotli encoder: the reference encoder for every
+# quality and window (the `brotli` CLI is used too, from `tests/`, when it is
+# installed). Its decoder lets the large-window test prove a stream is valid.
+brotli = "9.1"
 
 [workspace]
 members = ["."]

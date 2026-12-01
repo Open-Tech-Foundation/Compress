@@ -1,0 +1,72 @@
+//! Brotli against Google's `brotli` tool at every quality (0–11) and every
+//! RFC 7932 window (10–24): what it writes, we decode exactly.
+
+#![cfg(feature = "brotli")]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic,
+    reason = "tests operate on known-good values and assert shapes directly"
+)]
+
+mod common;
+
+use std::io::Write;
+use std::process::{Command, Stdio};
+
+use common::{missing, noise};
+use otf_compress::brotli;
+
+/// Run `brotli args` with `input` on stdin; `None` if there is no `brotli`.
+fn brotli_tool(args: &[String], input: &[u8]) -> Option<Vec<u8>> {
+    let Ok(mut child) = Command::new("brotli")
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    else {
+        missing("brotli");
+        return None;
+    };
+    let mut stdin = child.stdin.take().unwrap();
+    let input = input.to_vec();
+    let writer = std::thread::spawn(move || stdin.write_all(&input));
+    let out = child.wait_with_output().unwrap();
+    writer.join().unwrap().unwrap();
+    assert!(
+        out.status.success(),
+        "brotli {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Some(out.stdout)
+}
+
+#[test]
+fn we_decode_brotli_at_every_quality_and_window() {
+    let mut seed = 0xB207_0001;
+    let mut mixed = noise(&mut seed, 20_000, 256);
+    mixed.extend(b"Brotli is a generic-purpose lossless compression algorithm. ".repeat(600));
+    mixed.extend(noise(&mut seed, 30_000, 5));
+    for data in [Vec::new(), b"z".to_vec(), mixed, vec![0xAB; 100_000]] {
+        for quality in 0..=11 {
+            for window in 10..=24 {
+                let args = [
+                    "-c".to_string(),
+                    format!("-q{quality}"),
+                    format!("-w{window}"),
+                ];
+                let Some(theirs) = brotli_tool(&args, &data) else {
+                    return;
+                };
+                let out = brotli::decompress(&theirs, data.len()).unwrap();
+                assert!(
+                    out == data,
+                    "{} bytes, quality {quality}, window {window}",
+                    data.len()
+                );
+            }
+        }
+    }
+}
