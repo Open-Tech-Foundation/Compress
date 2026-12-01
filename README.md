@@ -12,10 +12,34 @@
 
 </div>
 
-> **Status: planning.** The crate is `otf-compress`. Its first release moves the
-> deflate, zlib, LZW and checksum code out of
+> **Status: C0.** The crate is `otf-compress`. Version 0.1.0 holds the
+> deflate, zlib, LZW and checksum code moved out of
 > [`otf-pixels-compress`](https://crates.io/crates/otf-pixels-compress), where it
 > is used in production today. See the [plan](docs/PLAN.md).
+
+## Use it
+
+```rust
+use otf_compress::{Crc32, Level, zlib_compress, zlib_decompress};
+
+let data = b"hello hello hello hello";
+let packed = zlib_compress(data, Level::new(6)?)?;
+let unpacked = zlib_decompress(&packed, 1 << 20)?; // refuses more than 1 MiB
+assert_eq!(unpacked, data);
+let checksum = Crc32::of(data);
+```
+
+Each format is a Cargo feature, all on by default: `deflate` (deflate and
+zlib), `lzw`. The checksums are always built. `std` is optional and adds no
+format.
+
+| Item | What it does |
+| --- | --- |
+| `zlib_compress`, `deflate`, `Level` | Compress, zlib-wrapped or raw, levels 0–9 |
+| `zlib_decompress`, `inflate_to` | Decompress a whole buffer, up to a byte limit |
+| `ZlibStream`, `Inflater` | Decompress incrementally, as input arrives |
+| `LzwEncoder`, `LzwDecoder`, `BitOrder` | LZW in GIF (LSB-first) or TIFF/PDF (MSB-first) order |
+| `Crc32`, `Adler32` | The checksums PNG, gzip and zlib use |
 
 ## Goals
 
@@ -29,13 +53,20 @@
 
 | Format | Decode | Encode | Status |
 |---|---|---|---|
-| Deflate, zlib | ✅ | ✅ | Moving from `otf-pixels-compress` |
+| Deflate, zlib | ✅ | ✅ | 0.1.0 (C0) |
 | gzip | planned | planned | C1 |
-| LZW (GIF, TIFF, PDF variants) | ✅ | ✅ | Moving from `otf-pixels-compress` |
+| LZW (GIF, TIFF, PDF variants) | ✅ | ✅ | 0.1.0 (C0) |
 | PackBits / RunLength | planned | planned | C1 |
 | Brotli | planned | later | C2, C4 |
 | Zstandard | planned | later | C3, C5 |
 | LZMA / xz, bzip2 | when needed | — | Later |
+
+## Development
+
+Every check CI runs is a [`tsr`](https://tsr.opentechf.org/) task in
+`tasks.toml`: `tsr ci` is what a pull request must pass. The tests compare
+against reference zlib (through `python3`) and libtiff (through Pillow);
+`tsr fuzz` needs nightly and `cargo-fuzz`.
 
 ## License
 

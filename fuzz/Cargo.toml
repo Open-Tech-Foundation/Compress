@@ -1,0 +1,31 @@
+[package]
+name = "otf-compress-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+otf-compress = { path = ".." }
+
+# The fuzz crate is deliberately outside the package: it needs nightly and
+# pulls in libfuzzer, neither of which should burden an ordinary build (P1).
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "inflate"
+path = "fuzz_targets/inflate.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "lzw_decode"
+path = "fuzz_targets/lzw_decode.rs"
+test = false
+doc = false
+bench = false
