@@ -201,3 +201,34 @@ fn the_golden_dictionary_loads_and_decodes() {
     let packed = cctx.compress(&data).unwrap();
     assert!(zstd::decompress_with_dictionary(&packed, &dictionary, data.len()).unwrap() == data);
 }
+
+/// What we write, libzstd decodes exactly: every level, one-shot and
+/// streamed, with and without checksums.
+#[test]
+fn libzstd_decodes_ours() {
+    use otf_compress::zstd::{Encoder, Level, Options};
+
+    for (name, data) in corpus() {
+        for level in 1..=22 {
+            let ours = zstd::compress(&data, Level::new(level).unwrap()).unwrap();
+            let back = ::zstd::stream::decode_all(&ours[..]).unwrap();
+            assert!(back == data, "{name}, level {level}");
+            // libzstd agrees about the declared content size.
+            let declared = ::zstd::zstd_safe::get_frame_content_size(&ours).unwrap();
+            assert_eq!(declared, Some(data.len() as u64), "{name}, level {level}");
+        }
+        let mut encoder = Encoder::new(&Options {
+            level: Level::new(6).unwrap(),
+            checksum: false,
+        });
+        let mut ours = Vec::new();
+        for piece in data.chunks(50_000) {
+            ours.extend(encoder.push(piece).unwrap());
+        }
+        ours.extend(encoder.finish().unwrap());
+        assert!(
+            ::zstd::stream::decode_all(&ours[..]).unwrap() == data,
+            "{name}, streamed"
+        );
+    }
+}

@@ -47,7 +47,7 @@ same shape: `decompress(data, limit)`, a streaming `Decoder` with `push` and
 | PackBits | libtiff, both ways |
 | RunLength | Ghostscript, byte for byte |
 | Brotli | Google's test vectors; the `brotli` tool both ways at every quality and window; Dropbox's encoder byte for byte |
-| Zstandard | libzstd at every level, window, long mode and with trained dictionaries; the `zstd` tool; the zstd repository's golden files |
+| Zstandard | libzstd and the `zstd` tool, both ways, at every level; long mode and trained dictionaries; the zstd repository's golden files |
 
 ## Development
 

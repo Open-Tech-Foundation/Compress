@@ -214,7 +214,7 @@ impl Table {
 
 /// Decode FSE-compressed weights (§4.2.1.2): two interleaved states over one
 /// table, until the stream runs out.
-fn fse_weights(data: &[u8]) -> Result<Vec<u8>> {
+pub(crate) fn fse_weights(data: &[u8]) -> Result<Vec<u8>> {
     let (table, used) = FseTable::read(data, 15, 6)?;
     let Some(stream) = data.get(used..) else {
         return Err(Error::malformed("zstd", "Huffman weights are truncated"));

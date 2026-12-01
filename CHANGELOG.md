@@ -62,6 +62,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   window 10–24 bits) and a streaming `Encoder` with `flush`. Byte-identical to
   Dropbox's encoder given the same settings, and decoded by the `brotli` tool at
   every quality and window. Fuzz target `brotli_roundtrip`.
+- C5: `zstd` encoding, written here: levels 1–22 (`Level`), `compress`,
+  `compress_with` (checksum on or off) and a streaming `Encoder` whose tables
+  grow with the stream. Hash-chain LZ77 with repeat offsets and lazy matching,
+  package-merge Huffman literals limited to 11 bits, FSE sequences with a
+  per-block choice of predefined, RLE or custom tables, and stored or RLE
+  blocks where those are smaller. Decoded by the `zstd` tool and libzstd at
+  every level. Fuzz target `zstd_roundtrip`.
 - `Xxh64`, the 64-bit xxHash, beside `Crc32` and `Adler32`.
 
 ### Changed

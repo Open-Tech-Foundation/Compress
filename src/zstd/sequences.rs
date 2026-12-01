@@ -9,7 +9,7 @@ use crate::{Error, Result};
 
 /// Literal-length codes 16–35: (baseline, extra bits). Codes 0–15 are their
 /// own value with no extra bits.
-const LITERAL_CODES: [(u32, u8); 20] = [
+pub(crate) const LITERAL_CODES: [(u32, u8); 20] = [
     (16, 1),
     (18, 1),
     (20, 1),
@@ -34,7 +34,7 @@ const LITERAL_CODES: [(u32, u8); 20] = [
 
 /// Match-length codes 32–52: (baseline, extra bits). Codes 0–31 are their
 /// value plus 3 with no extra bits.
-const MATCH_CODES: [(u32, u8); 21] = [
+pub(crate) const MATCH_CODES: [(u32, u8); 21] = [
     (35, 1),
     (37, 1),
     (39, 1),

@@ -5,6 +5,12 @@
 //! Huffman tables with their repeat modes, the content checksum, multiple and
 //! skippable frames, and dictionaries, raw or formatted (§5).
 //!
+//! Encoding ([`compress`], [`compress_with`], [`Encoder`]) uses hash-chain
+//! LZ77 with repeat offsets and lazy matching, Huffman-coded literals, and
+//! FSE-coded sequences with per-block choice of predefined, RLE or custom
+//! tables; blocks that do not shrink are stored. It does not write
+//! dictionaries or long-distance matching.
+//!
 //! ```
 //! # fn main() -> Result<(), otf_compress::Error> {
 //! use otf_compress::zstd;
@@ -20,11 +26,14 @@
 //! ```
 
 mod bits;
+mod encode;
 mod fse;
 mod huffman;
 mod sequences;
 
 use alloc::{format, vec::Vec};
+
+pub use encode::{Encoder, Level, Options, compress, compress_with};
 
 use crate::checksum::Xxh64;
 use crate::{Error, Result};

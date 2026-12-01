@@ -277,3 +277,38 @@ fn the_limit_holds_on_reference_output() {
     assert!(streamed.is_err());
     assert_eq!(zstd::decompress(&theirs, data.len()).unwrap(), data);
 }
+
+/// What we write, the `zstd` tool decodes, at every level, streamed or not.
+#[test]
+fn zstd_decodes_ours() {
+    use otf_compress::zstd::{Encoder, Level, Options};
+
+    for data in samples() {
+        for level in 1..=22 {
+            let ours = zstd::compress(&data, Level::new(level).unwrap()).unwrap();
+            let Some(back) = zstd_tool(&args(&["-d", "-c"]), &ours) else {
+                return;
+            };
+            assert!(back == data, "{} bytes, level {level}", data.len());
+        }
+        for (level, checksum, chunk) in
+            [(1, true, 100_000), (3, false, 4_096), (12, true, 1_000_000)]
+        {
+            let mut encoder = Encoder::new(&Options {
+                level: Level::new(level).unwrap(),
+                checksum,
+            });
+            let mut ours = Vec::new();
+            for piece in data.chunks(chunk) {
+                ours.extend(encoder.push(piece).unwrap());
+            }
+            ours.extend(encoder.finish().unwrap());
+            let back = zstd_tool(&args(&["-d", "-c"]), &ours).unwrap();
+            assert!(
+                back == data,
+                "{} bytes, streamed at level {level}",
+                data.len()
+            );
+        }
+    }
+}

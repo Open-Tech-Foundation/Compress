@@ -152,6 +152,9 @@ streaming with `flush` for responses served as they are made.
 
 ### C5 — Zstandard encode
 Same gates as C4, against the `zstd` tool.
+✅ Done: levels 1–22, one-shot (with content size) and streaming; decoded by
+the `zstd` tool and libzstd at every level. Not written: dictionaries and
+long-distance matching (decoding supports both).
 
 ### Later, on demand
 LZMA / xz, bzip2 — when ES-Runtime's archives need them.
