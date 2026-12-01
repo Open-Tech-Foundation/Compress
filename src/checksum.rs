@@ -1,9 +1,9 @@
-//! CRC-32 and Adler-32, the two checksums PNG needs.
+//! The checksums the formats carry: CRC-32, Adler-32 and XXH64.
 //!
-//! PNG puts a CRC-32 on every chunk (PNG spec §5.5) and zlib puts an Adler-32
-//! on the decompressed stream (RFC 1950 §2.2). Both are computed
-//! incrementally, so a streaming decoder verifies as bytes arrive rather than
-//! buffering to check afterwards.
+//! PNG and gzip put a CRC-32 on their data (PNG spec §5.5, RFC 1952), zlib an
+//! Adler-32 (RFC 1950 §2.2), and Zstandard the low 32 bits of an XXH64
+//! (RFC 8878 §3.1.1). All are computed incrementally, so a streaming decoder
+//! verifies as bytes arrive rather than buffering to check afterwards.
 
 /// The CRC-32 lookup table, built at compile time.
 ///
@@ -134,6 +134,148 @@ impl Default for Adler32 {
     }
 }
 
+/// XXH64's five primes.
+const P1: u64 = 0x9E37_79B1_85EB_CA87;
+const P2: u64 = 0xC2B2_AE3D_27D4_EB4F;
+const P3: u64 = 0x1656_67B1_9E37_79F9;
+const P4: u64 = 0x85EB_CA77_C2B2_AE63;
+const P5: u64 = 0x27D4_EB2F_1656_67C5;
+
+/// XXH64, the 64-bit xxHash (as specified by its reference implementation and
+/// used by Zstandard's content checksum).
+#[derive(Debug, Clone)]
+pub struct Xxh64 {
+    seed: u64,
+    lanes: [u64; 4],
+    /// Bytes not yet making a full 32-byte stripe.
+    buffer: [u8; 32],
+    buffered: usize,
+    total: u64,
+}
+
+impl Xxh64 {
+    /// A hasher with `seed` (Zstandard uses 0).
+    #[must_use]
+    pub const fn new(seed: u64) -> Self {
+        Self {
+            seed,
+            lanes: [
+                seed.wrapping_add(P1).wrapping_add(P2),
+                seed.wrapping_add(P2),
+                seed,
+                seed.wrapping_sub(P1),
+            ],
+            buffer: [0; 32],
+            buffered: 0,
+            total: 0,
+        }
+    }
+
+    const fn round(acc: u64, input: u64) -> u64 {
+        acc.wrapping_add(input.wrapping_mul(P2))
+            .rotate_left(31)
+            .wrapping_mul(P1)
+    }
+
+    const fn merge(acc: u64, lane: u64) -> u64 {
+        (acc ^ Self::round(0, lane))
+            .wrapping_mul(P1)
+            .wrapping_add(P4)
+    }
+
+    fn stripe(&mut self, stripe: &[u8; 32]) {
+        for (lane, word) in self.lanes.iter_mut().zip(stripe.chunks_exact(8)) {
+            let mut bytes = [0; 8];
+            bytes.copy_from_slice(word);
+            *lane = Self::round(*lane, u64::from_le_bytes(bytes));
+        }
+    }
+
+    /// Add `bytes` to the hash.
+    pub fn update(&mut self, mut bytes: &[u8]) {
+        self.total = self.total.wrapping_add(bytes.len() as u64);
+        if self.buffered > 0 {
+            let take = (32 - self.buffered).min(bytes.len());
+            let (head, rest) = bytes.split_at(take);
+            if let Some(slot) = self.buffer.get_mut(self.buffered..self.buffered + take) {
+                slot.copy_from_slice(head);
+            }
+            self.buffered += take;
+            bytes = rest;
+            if self.buffered < 32 {
+                return;
+            }
+            let stripe = self.buffer;
+            self.stripe(&stripe);
+            self.buffered = 0;
+        }
+        let mut stripes = bytes.chunks_exact(32);
+        for chunk in &mut stripes {
+            let mut stripe = [0; 32];
+            stripe.copy_from_slice(chunk);
+            self.stripe(&stripe);
+        }
+        let rest = stripes.remainder();
+        if let Some(slot) = self.buffer.get_mut(..rest.len()) {
+            slot.copy_from_slice(rest);
+        }
+        self.buffered = rest.len();
+    }
+
+    /// The hash of everything added.
+    #[must_use]
+    pub fn finish(&self) -> u64 {
+        let [v1, v2, v3, v4] = self.lanes;
+        let mut h = if self.total >= 32 {
+            let mut h = v1
+                .rotate_left(1)
+                .wrapping_add(v2.rotate_left(7))
+                .wrapping_add(v3.rotate_left(12))
+                .wrapping_add(v4.rotate_left(18));
+            for lane in self.lanes {
+                h = Self::merge(h, lane);
+            }
+            h
+        } else {
+            self.seed.wrapping_add(P5)
+        };
+        h = h.wrapping_add(self.total);
+        let tail = self.buffer.get(..self.buffered).unwrap_or(&[]);
+        let mut words = tail.chunks_exact(8);
+        for word in &mut words {
+            let mut bytes = [0; 8];
+            bytes.copy_from_slice(word);
+            h ^= Self::round(0, u64::from_le_bytes(bytes));
+            h = h.rotate_left(27).wrapping_mul(P1).wrapping_add(P4);
+        }
+        let mut rest = words.remainder();
+        if rest.len() >= 4 {
+            let mut bytes = [0; 4];
+            bytes.copy_from_slice(rest.get(..4).unwrap_or(&[0; 4]));
+            h ^= u64::from(u32::from_le_bytes(bytes)).wrapping_mul(P1);
+            h = h.rotate_left(23).wrapping_mul(P2).wrapping_add(P3);
+            rest = rest.get(4..).unwrap_or(&[]);
+        }
+        for &byte in rest {
+            h ^= u64::from(byte).wrapping_mul(P5);
+            h = h.rotate_left(11).wrapping_mul(P1);
+        }
+        h ^= h >> 33;
+        h = h.wrapping_mul(P2);
+        h ^= h >> 29;
+        h = h.wrapping_mul(P3);
+        h ^ (h >> 32)
+    }
+
+    /// The hash of `bytes` with `seed`, in one call.
+    #[must_use]
+    pub fn of(bytes: &[u8], seed: u64) -> u64 {
+        let mut hasher = Self::new(seed);
+        hasher.update(bytes);
+        hasher.finish()
+    }
+}
+
 #[cfg(test)]
 #[allow(
     clippy::unwrap_used,
@@ -228,5 +370,31 @@ mod tests {
     fn defaults_are_fresh_checksums() {
         assert_eq!(Crc32::default().finish(), Crc32::new().finish());
         assert_eq!(Adler32::default().finish(), Adler32::new().finish());
+    }
+
+    /// Values from the xxHash reference implementation's sanity checks.
+    #[test]
+    fn xxh64_reference_values() {
+        assert_eq!(Xxh64::of(b"", 0), 0xEF46_DB37_51D8_E999);
+        assert_eq!(Xxh64::of(b"abc", 0), 0x44BC_2CF5_AD77_0999);
+        assert_eq!(
+            Xxh64::of(b"Nobody inspects the spammish repetition", 0),
+            0xFBCE_A83C_8A37_8BF1
+        );
+    }
+
+    #[test]
+    fn xxh64_incremental_matches_one_shot() {
+        let data: Vec<u8> = (0..1000_u32).map(|i| (i * 31 + i / 7) as u8).collect();
+        for seed in [0, 1, u64::MAX] {
+            let whole = Xxh64::of(&data, seed);
+            for split in [1, 3, 31, 32, 33, 64, 100] {
+                let mut hasher = Xxh64::new(seed);
+                for piece in data.chunks(split) {
+                    hasher.update(piece);
+                }
+                assert_eq!(hasher.finish(), whole, "split {split}");
+            }
+        }
     }
 }

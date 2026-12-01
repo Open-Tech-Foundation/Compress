@@ -22,7 +22,7 @@ brotli-decompressor = { version = "6.4", default-features = false, optional = tr
 
 # P5: one feature per format. Checksums are always built.
 [features]
-default = ["deflate", "gzip", "lzw", "packbits", "runlength"]
+default = ["deflate", "gzip", "lzw", "packbits", "runlength", "zstd"]
 # Deflate (RFC 1951) and zlib (RFC 1950), both directions.
 deflate = []
 # Brotli decoding (RFC 7932), through Dropbox's crate. Not default: it is
@@ -36,6 +36,8 @@ lzw = []
 packbits = []
 # PDF's RunLengthDecode filter (ISO 32000-1 §7.4.5), both directions.
 runlength = []
+# Zstandard (RFC 8878).
+zstd = []
 # Conveniences for `std` users only (P7); no format needs it.
 std = []
 

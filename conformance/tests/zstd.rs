@@ -1,0 +1,203 @@
+//! Zstandard decoding against Meta's C libzstd: every level, explicit
+//! windows, long-distance matching, checksums, content-size flags, trained
+//! dictionaries, and the zstd repository's golden files.
+
+use std::path::PathBuf;
+
+use ::zstd::zstd_safe::CParameter;
+use otf_compress::zstd::{self, Dictionary};
+use otf_compress_conformance::{Rng, corpus};
+
+fn vectors() -> PathBuf {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("vectors/zstd");
+    assert!(
+        dir.join("golden-decompression").exists(),
+        "run conformance/fetch-vectors.sh first"
+    );
+    dir
+}
+
+/// Decode one-shot and in `chunk`-byte pieces; both must agree.
+fn decode_both(packed: &[u8], limit: usize, chunk: usize) -> Vec<u8> {
+    let whole = zstd::decompress(packed, limit).unwrap();
+    let mut decoder = zstd::Decoder::new(limit);
+    let mut streamed = Vec::new();
+    for piece in packed.chunks(chunk.max(1)) {
+        streamed.extend(decoder.push(piece).unwrap());
+    }
+    streamed.extend(decoder.finish().unwrap());
+    assert!(whole == streamed, "streaming and one-shot disagree");
+    whole
+}
+
+fn compress_with(data: &[u8], params: &[CParameter]) -> Vec<u8> {
+    let mut cctx = ::zstd::bulk::Compressor::new(0).unwrap();
+    for &param in params {
+        cctx.set_parameter(param).unwrap();
+    }
+    cctx.compress(data).unwrap()
+}
+
+#[test]
+fn every_level_decodes() {
+    for (name, data) in corpus() {
+        for level in (-7..=22).filter(|l| *l != 0) {
+            let packed = ::zstd::bulk::compress(&data, level).unwrap();
+            assert!(
+                decode_both(&packed, data.len(), 32_771) == data,
+                "{name}, level {level}"
+            );
+        }
+    }
+}
+
+#[test]
+fn frame_parameters_decode() {
+    let mut rng = Rng::new(0x2575_0002);
+    let mut data = rng.bytes(400_000, 256);
+    let copy = data[..200_000].to_vec();
+    data.extend_from_slice(&copy);
+    data.extend(rng.bytes(300, 4).iter().cycle().take(300_000));
+    for window_log in [10, 11, 17, 20, 23, 27] {
+        for checksum in [false, true] {
+            for content_size in [false, true] {
+                let packed = compress_with(
+                    &data,
+                    &[
+                        CParameter::CompressionLevel(7),
+                        CParameter::WindowLog(window_log),
+                        CParameter::ChecksumFlag(checksum),
+                        CParameter::ContentSizeFlag(content_size),
+                    ],
+                );
+                let out = decode_both(&packed, data.len(), 100_003);
+                assert!(
+                    out == data,
+                    "window {window_log}, checksum {checksum}, size {content_size}"
+                );
+            }
+        }
+    }
+    for params in [
+        vec![
+            CParameter::EnableLongDistanceMatching(true),
+            CParameter::WindowLog(27),
+        ],
+        vec![
+            CParameter::CompressionLevel(19),
+            CParameter::EnableLongDistanceMatching(true),
+        ],
+        vec![
+            CParameter::CompressionLevel(1),
+            CParameter::TargetCBlockSize(1340),
+        ],
+        vec![CParameter::CompressionLevel(12), CParameter::MinMatch(3)],
+        vec![
+            CParameter::Strategy(::zstd::zstd_safe::Strategy::ZSTD_btultra2),
+            CParameter::WindowLog(21),
+        ],
+    ] {
+        let packed = compress_with(&data, &params);
+        assert!(
+            decode_both(&packed, data.len(), 65_536) == data,
+            "{params:?}"
+        );
+    }
+}
+
+#[test]
+fn trained_dictionaries_decode() {
+    let mut rng = Rng::new(0xD1C7);
+    let samples: Vec<Vec<u8>> = (0..500)
+        .map(|i| {
+            format!(
+                "GET /api/v2/items/{i}?sort=desc&page={} HTTP/1.1\r\nHost: example.org\r\nAccept: application/json\r\nX-Request: {}\r\n\r\n",
+                rng.next() % 40,
+                rng.next() % 100_000
+            )
+            .into_bytes()
+        })
+        .collect();
+    let trained = ::zstd::dict::from_samples(&samples, 8192).unwrap();
+    let dictionary = Dictionary::new(&trained).unwrap();
+    assert_ne!(dictionary.id(), 0);
+    for level in [1, 3, 9, 19] {
+        let mut cctx = ::zstd::bulk::Compressor::with_dictionary(level, &trained).unwrap();
+        for sample in samples.iter().step_by(23) {
+            let packed = cctx.compress(sample).unwrap();
+            let back =
+                zstd::decompress_with_dictionary(&packed, &dictionary, sample.len()).unwrap();
+            assert!(back == *sample, "level {level}");
+            let mut decoder = zstd::Decoder::with_dictionary(dictionary.clone(), sample.len());
+            let mut streamed = Vec::new();
+            for piece in packed.chunks(5) {
+                streamed.extend(decoder.push(piece).unwrap());
+            }
+            streamed.extend(decoder.finish().unwrap());
+            assert!(streamed == *sample, "level {level}, streamed");
+        }
+    }
+    // A dictionary of raw content works the same way.
+    let raw: Vec<u8> = samples[..40].concat();
+    let raw_dictionary = Dictionary::new(&raw).unwrap();
+    let mut cctx = ::zstd::bulk::Compressor::with_dictionary(5, &raw).unwrap();
+    for sample in &samples[100..120] {
+        let packed = cctx.compress(sample).unwrap();
+        assert!(
+            zstd::decompress_with_dictionary(&packed, &raw_dictionary, sample.len()).unwrap()
+                == *sample
+        );
+    }
+}
+
+#[test]
+fn golden_files_decode_as_libzstd_does() {
+    let dir = vectors().join("golden-decompression");
+    let mut checked = 0;
+    for entry in std::fs::read_dir(&dir).unwrap() {
+        let path = entry.unwrap().path();
+        let packed = std::fs::read(&path).unwrap();
+        let expected = ::zstd::stream::decode_all(&packed[..]).unwrap();
+        let out = decode_both(&packed, expected.len(), 1000);
+        assert!(out == expected, "{}", path.display());
+        checked += 1;
+    }
+    assert_eq!(checked, 4);
+}
+
+#[test]
+fn golden_errors_are_rejected() {
+    let dir = vectors().join("golden-decompression-errors");
+    let mut checked = 0;
+    for entry in std::fs::read_dir(&dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_none_or(|e| e != "zst") {
+            continue;
+        }
+        let packed = std::fs::read(&path).unwrap();
+        assert!(
+            ::zstd::stream::decode_all(&packed[..]).is_err(),
+            "libzstd rejects {}",
+            path.display()
+        );
+        assert!(
+            zstd::decompress(&packed, 1 << 20).is_err(),
+            "we must reject {}",
+            path.display()
+        );
+        checked += 1;
+    }
+    assert_eq!(checked, 3);
+}
+
+#[test]
+fn the_golden_dictionary_loads_and_decodes() {
+    let bytes =
+        std::fs::read(vectors().join("golden-dictionaries/http-dict-missing-symbols")).unwrap();
+    let dictionary = Dictionary::new(&bytes).unwrap();
+    let data =
+        b"GET /index.html HTTP/1.1\r\nHost: example.com\r\nUser-Agent: test\r\n\r\n".repeat(3);
+    let mut cctx = ::zstd::bulk::Compressor::with_dictionary(3, &bytes).unwrap();
+    let packed = cctx.compress(&data).unwrap();
+    assert!(zstd::decompress_with_dictionary(&packed, &dictionary, data.len()).unwrap() == data);
+}

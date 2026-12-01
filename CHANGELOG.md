@@ -49,6 +49,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   every quality and window, and the `brotli` tool. Fuzz target
   `brotli_decode`.
 
+- C3: `zstd` decoding (RFC 8878), written here: every block and literals type,
+  FSE and Huffman tables with repeat modes, repeat offsets, content checksum,
+  multiple and skippable frames, and raw and formatted dictionaries; a
+  streaming `Decoder` that holds one block of input and the window of output.
+  Checked against libzstd at every level, window and long mode, the `zstd`
+  tool, the zstd golden files, and RFC 8878 Appendix A cell by cell. Huffman
+  codes up to 12 bits are accepted, as libzstd does, though §4.2.1 says 11
+  (the golden dictionary needs 12). Fuzz target `zstd_decode`.
+- `Xxh64`, the 64-bit xxHash, beside `Crc32` and `Adler32`.
+
 ### Changed
 
 - P1 allows one kind of dependency: a pure-Rust crate from a top-tier

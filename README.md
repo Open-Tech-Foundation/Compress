@@ -30,7 +30,7 @@ let checksum = Crc32::of(data);
 ```
 
 Each format is a module and a Cargo feature: `deflate` (and `zlib`), `gzip`,
-`lzw`, `packbits`, `runlength` are on by default; `brotli` is opt-in because it
+`lzw`, `packbits`, `runlength`, `zstd` are on by default; `brotli` is opt-in because it
 is the one format with dependencies. Every module has the
 same shape: `decompress(data, limit)`, a streaming `Decoder` with `push` and
 `finish` where the format allows, and `compress`. The checksums (`Crc32`, `Adler32`) are always built.
@@ -47,6 +47,7 @@ same shape: `decompress(data, limit)`, a streaming `Decoder` with `push` and
 | PackBits | libtiff, both ways |
 | RunLength | Ghostscript, byte for byte |
 | Brotli | Google's test vectors; the `brotli` tool at every quality and window |
+| Zstandard | libzstd at every level, window, long mode and with trained dictionaries; the `zstd` tool; the zstd repository's golden files |
 
 ## Development
 

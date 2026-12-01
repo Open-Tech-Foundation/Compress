@@ -18,6 +18,7 @@ fetch() { # format base-url
     while read -r sum name; do
         [ -z "$name" ] && continue
         if [ ! -f "$dir/$name" ] || ! echo "$sum  $dir/$name" | sha256sum -c --status; then
+            mkdir -p "$(dirname "$dir/$name")"
             curl -sSfL "$base/$name" -o "$dir/$name.part"
             mv "$dir/$name.part" "$dir/$name"
         fi
@@ -28,3 +29,7 @@ fetch() { # format base-url
 
 # Google's Brotli test vectors (MIT): each X.compressed[.NN] decodes to X.
 fetch brotli "https://raw.githubusercontent.com/google/brotli/v1.2.0/tests/testdata"
+
+# Zstandard's golden files (BSD): golden-decompression must decode,
+# golden-decompression-errors must be rejected, golden-dictionaries must load.
+fetch zstd "https://raw.githubusercontent.com/facebook/zstd/v1.5.7/tests"

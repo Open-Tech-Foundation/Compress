@@ -136,6 +136,11 @@ dictionaries.
 **Done when** output of the `zstd` tool at every level, including long-distance
 mode, decodes exactly, and the reference test vectors pass.
 **Unlocks:** HTTP `zstd` in ES-Runtime, zstd in TIFF and zip.
+✅ Done: libzstd (C, via the `zstd` crate) at every level −7…22, window logs
+10–27, long-distance matching and trained and raw dictionaries; the `zstd`
+tool including `--ultra` and `--long`; the zstd v1.5.7 golden files; RFC
+8878 Appendix A cell by cell. One deviation, toward the reference: Huffman
+codes of 12 bits are accepted as libzstd accepts them, where §4.2.1 says 11.
 
 ### C4 — Brotli encode
 For ES-Runtime HTTP responses, through Dropbox's `brotli` (P1), qualities 0–11
