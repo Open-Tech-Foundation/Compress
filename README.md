@@ -2,7 +2,9 @@
 
 # Compress
 
-***Compression in pure Rust: deflate, gzip, LZW, Brotli, Zstandard and more. Built for untrusted input.***
+***Compression for Rust: deflate, gzip, LZW, Brotli, Zstandard and more, built for untrusted input***
+
+[crates.io](https://crates.io/crates/otf-compress) | [Docs](https://docs.rs/otf-compress) | [Benchmarks](docs/BENCHMARKS.md) | [Plan](docs/PLAN.md)
 
 </div>
 
@@ -12,52 +14,186 @@
 
 </div>
 
-> **Status: C0.** The crate is `otf-compress`. Version 0.1.0 holds the
-> deflate, zlib, LZW and checksum code moved out of
-> [`otf-pixels-compress`](https://crates.io/crates/otf-pixels-compress), where it
-> is used in production today. See the [plan](docs/PLAN.md).
-
-## Use it
+> One crate, one API, every common lossless format. Every decoder takes an
+> output limit, so a decompression bomb is an error rather than an
+> out-of-memory, and malformed input is an error, never a panic.
 
 ```rust
-use otf_compress::{Crc32, Level, zlib_compress, zlib_decompress};
+use otf_compress::{gzip, zstd};
 
-let data = b"hello hello hello hello";
-let packed = zlib_compress(data, Level::new(6)?)?;
-let unpacked = zlib_decompress(&packed, 1 << 20)?; // refuses more than 1 MiB
-assert_eq!(unpacked, data);
-let checksum = Crc32::of(data);
+let data = b"hello hello hello hello".repeat(100);
+
+// Every decoder takes an output limit, so a decompression bomb is an error.
+let packed = zstd::compress(&data, zstd::Level::DEFAULT)?;
+assert_eq!(zstd::decompress(&packed, 1 << 20)?, data);
+
+// Every format has the same shape.
+let gz = gzip::compress(&data, otf_compress::Level::DEFAULT)?;
+assert_eq!(gzip::decompress(&gz, 1 << 20)?, data);
 ```
 
-Each format is a module and a Cargo feature: `deflate` (and `zlib`), `gzip`,
-`lzw`, `packbits`, `runlength`, `zstd` are on by default; `brotli` (decode) and
-`brotli-encode` are opt-in because Brotli is the one format with dependencies. Every module has the
-same shape: `decompress(data, limit)`, a streaming `Decoder` with `push` and
-`finish` where the format allows, and `compress`. The checksums (`Crc32`, `Adler32`) are always built.
-`std` is optional and adds no format. The names from `otf-pixels-compress`
-(`zlib_compress`, `Inflater`, `LzwDecoder`, …) still work.
+The crate never does I/O. Streaming decoders take bytes as they arrive and
+hand back what they decoded, holding only the format's window:
+
+```rust
+let mut decoder = zstd::Decoder::new(64 << 20); // at most 64 MiB out
+for chunk in chunks {
+    sink.write_all(&decoder.push(chunk)?)?;
+}
+sink.write_all(&decoder.finish()?)?;
+```
+
+> [!NOTE]
+> **Pre-1.0.** The API can change between minor versions; see the
+> [changelog](CHANGELOG.md).
+
+## Why Compress
+
+| Need | How Compress meets it |
+| --- | --- |
+| 🧰 **One API for every format** | `decompress(data, limit)`, a streaming `Decoder`, and `compress`, the same in every module. One crate instead of one per format. |
+| 🔒 **Safe on hostile input** | `#![forbid(unsafe_code)]`; every decoder takes an output limit; malformed or truncated input is an error, never a panic. Every decoder is fuzzed. |
+| 🦀 **Pure Rust, `no_std`** | Builds without `std`, so it runs in embedded, wasm and kernels. No C toolchain, no system libraries. |
+| 📦 **No dependencies by default** | Everything is written here, except Brotli, which uses Dropbox's pure-Rust crates behind an opt-in feature ([P1](docs/PLAN.md#3-principles)). |
+| 🧪 **Checked against references** | Each format is cross-checked, in both directions, against zlib, GNU gzip, libtiff, Ghostscript, Google's brotli and libzstd. |
+
+## Compared with other crates
+
+The usual way to cover these formats in Rust is one crate each:
+
+| Format | **Compress** | Usual alternative | The alternative is |
+| --- | --- | --- | --- |
+| Deflate, zlib, gzip | Written here | `flate2` | A `std::io` wrapper over `miniz_oxide` (Rust) or zlib (C) |
+| LZW (GIF, TIFF, PDF) | Written here | `weezl` | Pure Rust, LZW only |
+| PackBits, RunLength | Written here | Usually hand-rolled per project | — |
+| Brotli | Dropbox's crates, wrapped | `brotli` (Dropbox) | The same codec, with its own API and allocator traits |
+| Zstandard | Written here | `zstd` | Bindings to Meta's C libzstd: needs a C toolchain |
+
+What Compress adds is the same shape and the same guarantees across all of
+them: an output limit on every decoder, one error type, bounded-memory
+streaming, and `no_std`.
+
+### Speed today
+
+`lcet10.txt` (426 KB of text), one thread, i7-8700K. Size, then MB/s
+compressing and decompressing. The full table is in
+[docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+
+| Format | Setting | **Compress** | Reference |
+| --- | --- | --- | --- |
+| Zstandard | level 3 | 145,814 B · 58 / 213 MB/s | libzstd: 141,024 B · 195 / 1,003 MB/s |
+| Zstandard | level 19 | 129,721 B · 7 / 255 MB/s | libzstd: 121,336 B · 4 / 986 MB/s |
+| zlib | level 6 | 179,921 B · 14 / 212 MB/s | zlib: 144,904 B · 25 / 294 MB/s |
+| LZW (TIFF) | — | 218,261 B · 99 / 112 MB/s | `weezl`: 218,379 B · 56 / 170 MB/s |
+| Brotli | quality 5 | 133,997 B · 29 / 465 MB/s | Dropbox `brotli`: identical, as it is the same codec |
+
+Zstandard's sizes are close to libzstd's, but libzstd is still several times
+faster. The deflate encoder writes only fixed Huffman blocks, so its output
+is 19–30% larger than zlib's on text. Both are the next things to improve.
+
+## Install
+
+```sh
+cargo add otf-compress
+```
+
+Requires Rust 1.85+. Each format is a Cargo feature:
+
+| Feature | Module | Default |
+| --- | --- | --- |
+| `deflate` | `deflate`, `zlib` | ✅ |
+| `gzip` | `gzip` | ✅ |
+| `lzw` | `lzw` | ✅ |
+| `packbits` | `packbits` | ✅ |
+| `runlength` | `runlength` | ✅ |
+| `zstd` | `zstd` | ✅ |
+| `brotli` | `brotli` (decoding) | — |
+| `brotli-encode` | `brotli` (encoding too) | — |
+| `std` | Conveniences only; no format needs it | — |
+
+Brotli is opt-in because it is the one format with dependencies; decoding and
+encoding are separate features because the encoder is much larger to build.
+
+## Formats
+
+| Format | Decode | Encode |
+| --- | --- | --- |
+| **Deflate, zlib** (RFC 1951, 1950) | Streaming, Adler-32 checked | Levels 0–9, fixed Huffman blocks |
+| **gzip** (RFC 1952) | Multi-member; every header field parsed and verified, header CRC included | Any header: name, comment, extra, mtime, header CRC |
+| **LZW** | GIF (LSB-first), TIFF and PDF (MSB-first, early change) | Both dialects; TIFF output byte-identical to libtiff |
+| **PackBits** | TIFF and Apple | About 1% smaller than libtiff's over the test corpus |
+| **RunLength** (PDF `RunLengthDecode`) | Stops at end-of-data | Byte-identical to Ghostscript |
+| **Brotli** (RFC 7932) | Streaming; the non-standard large-window extension is refused | Qualities 0–11, windows 10–24 bits, streaming with `flush` |
+| **Zstandard** (RFC 8878) | Every block and literals type, multiple and skippable frames, checksums, raw and formatted dictionaries | Levels 1–22, one-shot or streaming, optional checksum |
+
+Checksums are always built: `Crc32`, `Adler32` and `Xxh64`.
+
+## The API
+
+Every format module has the same shape:
+
+| Item | What it does |
+| --- | --- |
+| `decompress(data, limit)` | Decode a whole input, refusing to produce more than `limit` bytes |
+| `Decoder::new(limit)`, `push`, `finish` | Decode incrementally with bounded memory; `finish` reports truncation |
+| `compress(data, …)` | Encode a whole input, at a level where the format has one; gzip, Brotli and Zstandard also have `compress_with` for more settings |
+| `Encoder::new(options)`, `push`, `finish` | Encode incrementally (Brotli and Zstandard) |
+
+Errors are one type, `otf_compress::Error`, which names the format and says
+what was wrong. The names from `otf-pixels-compress` (`zlib_compress`,
+`Inflater`, `LzwDecoder`, …) still work at the crate root.
 
 ## Checked against
 
 | Format | Reference |
-|---|---|
-| Deflate, zlib | C zlib (via Python and `flate2`), both ways, every level |
+| --- | --- |
+| Deflate, zlib | C zlib, both ways, every level |
 | gzip | GNU `gzip` and `flate2`, both ways, every level and header flag, multi-member |
 | LZW | libtiff byte for byte; Ghostscript (PDF) and `weezl`, both ways |
 | PackBits | libtiff, both ways |
 | RunLength | Ghostscript, byte for byte |
-| Brotli | Google's test vectors; the `brotli` tool both ways at every quality and window; Dropbox's encoder byte for byte |
-| Zstandard | libzstd and the `zstd` tool, both ways, at every level; long mode and trained dictionaries; the zstd repository's golden files |
+| Brotli | Google's test vectors; the `brotli` tool both ways at every quality and window |
+| Zstandard | libzstd and the `zstd` tool, both ways, at every level; long mode and trained dictionaries; the zstd repository's golden files; RFC 8878 Appendix A |
 
-Performance against the references is in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+Where we differ from a specification, we follow the reference implementation
+and say so in the source: Zstandard Huffman codes of 12 bits are accepted, as
+libzstd accepts them, though RFC 8878 says 11.
 
-## Development
+## Used by
 
-Every check CI runs is a [`tsr`](https://tsr.opentechf.org/) task in
-`tasks.toml`: `tsr ci` is what a pull request must pass. The tests compare
-against reference zlib (through `python3`) and libtiff (through Pillow);
-`tsr fuzz` needs nightly and `cargo-fuzz`.
+Compress collects compression that is spread across the Open Tech Foundation
+projects today. Each switches over as the formats it needs are released:
+
+| Project | Formats |
+| --- | --- |
+| [**Pixels**](https://github.com/Open-Tech-Foundation/Pixels) | zlib (PNG, TIFF), LZW (GIF, TIFF), PackBits (TIFF), Brotli (JPEG XL); its code moved here |
+| **otf-fonts** | zlib (WOFF), Brotli (WOFF2) |
+| **PDF** | Flate, LZW, RunLength |
+| [**ES-Runtime**](https://esrun.opentechf.org) | gzip, deflate, Brotli and Zstandard for HTTP and `CompressionStream` |
+
+## Documentation
+
+| Doc | Purpose |
+| --- | --- |
+| [PLAN.md](docs/PLAN.md) | Scope, principles (including the dependency rule) and phases |
+| [BENCHMARKS.md](docs/BENCHMARKS.md) | Size and speed against each reference |
+| [CHANGELOG.md](CHANGELOG.md) | What changed, per release |
+
+## Develop
+
+```sh
+tsr ci            # fmt, clippy, tests, docs, feature combinations
+tsr conformance   # cross-check against zlib, libzstd, weezl and Brotli's vectors
+tsr nostd         # build for a target with no std at all
+tsr fuzz          # a short run of every fuzz target (nightly + cargo-fuzz)
+tsr bench         # size and speed against the references
+```
+
+The tests drive reference tools when they are installed: `gzip`, `zstd`,
+`brotli`, Ghostscript, and Python with Pillow for zlib and libtiff. CI
+requires all of them. Tasks are defined in `tasks.toml` and run with
+[tsr](https://tsr.opentechf.org).
 
 ## License
 
-[Apache-2.0](LICENSE)
+Apache-2.0 — see [LICENSE](LICENSE).

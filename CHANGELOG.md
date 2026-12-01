@@ -75,6 +75,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- README rewritten in the Pixels layout: why, comparison with the usual
+  crates, speed against the references, features, formats, the shared API,
+  what each format is checked against, and planned adopters.
 - P1 allows one kind of dependency: a pure-Rust crate from a top-tier
   provider, proven in its production, with `unsafe` off, behind its format's
   feature. Brotli (C2, C4) will use Dropbox's crates; everything else is
