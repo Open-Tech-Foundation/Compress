@@ -16,7 +16,7 @@
 ## Project rules
 
 * `docs/PLAN.md` is the plan. Work in its phase order; a phase is done when its "Done when" checks pass.
-* No dependencies in shipped crates (P1). `no_std` + `alloc`; `std` only behind an optional feature (P7). Reference tools (`gzip`, `brotli`, `zstd`) are for tests only.
+* No dependencies in shipped crates (P1), except pure-Rust crates from a top-tier provider, proven in their production, with `unsafe` off, behind that format's feature (today: Dropbox's Brotli crates). Everything else we write. `no_std` + `alloc`; `std` only behind an optional feature (P7). Reference tools and crates (`gzip`, `brotli`, `zstd`, `flate2`, …) are for `tests/` and `conformance/` only.
 * `#![forbid(unsafe_code)]`. Every decoder takes an output limit. Malformed input is an error, never a panic.
 * Every decoder gets a fuzz target in the same change that adds it.
 * Never weaken a test or a reference comparison to make it pass. If output differs from the reference tool, our code is wrong until shown otherwise.

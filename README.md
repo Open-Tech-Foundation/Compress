@@ -2,7 +2,7 @@
 
 # Compress
 
-***Compression in pure Rust: deflate, gzip, LZW, Brotli, Zstandard and more. No dependencies, built for untrusted input.***
+***Compression in pure Rust: deflate, gzip, LZW, Brotli, Zstandard and more. Built for untrusted input.***
 
 </div>
 
@@ -43,7 +43,9 @@ format.
 
 ## Goals
 
-- **Pure Rust, no dependencies, `no_std`**: the caller does the I/O. `#![forbid(unsafe_code)]`.
+- **Pure Rust, `no_std`**: the caller does the I/O. `#![forbid(unsafe_code)]`.
+- **No dependencies**, except Dropbox's pure-Rust Brotli crates behind the
+  `brotli` feature (see P1 in the [plan](docs/PLAN.md)). Everything else is written here.
 - **Safe on hostile input**: every decoder takes an output limit, so a
   decompression bomb is an error, and malformed data is an error, never a panic.
 - **One crate, a feature per format**: take only what you use.
@@ -57,7 +59,7 @@ format.
 | gzip | planned | planned | C1 |
 | LZW (GIF, TIFF, PDF variants) | ✅ | ✅ | 0.1.0 (C0) |
 | PackBits / RunLength | planned | planned | C1 |
-| Brotli | planned | later | C2, C4 |
+| Brotli | planned | planned | C2, C4 (Dropbox's crates) |
 | Zstandard | planned | later | C3, C5 |
 | LZMA / xz, bzip2 | when needed | — | Later |
 

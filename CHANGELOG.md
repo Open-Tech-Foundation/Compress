@@ -25,6 +25,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- P1 allows one kind of dependency: a pure-Rust crate from a top-tier
+  provider, proven in its production, with `unsafe` off, behind its format's
+  feature. Brotli (C2, C4) will use Dropbox's crates; everything else is
+  written here.
 - The LZW encoder's string table is a fixed open-addressing table instead of
   `HashMap`, which needs `std`. Its output is byte-identical.
 

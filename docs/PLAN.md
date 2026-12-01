@@ -46,8 +46,22 @@ The repository is general-purpose: anyone can use it, not just OTF projects.
 
 ## 3. Principles
 
-**P1 — No dependencies.** Not even dev-dependencies in shipped crates; reference
-tools are used from the test harness only.
+**P1 — No dependencies, with one narrow exception.** We write the code
+ourselves unless a crate meets *all* of these:
+
+- pure Rust, with `unsafe` forbidden in the configuration we build;
+- maintained by a top-tier provider (e.g. Google, Dropbox) rather than an
+  individual or community project;
+- proven in that provider's production.
+
+A crate that qualifies sits behind its format's feature, so a user who does not
+enable that format still compiles no dependencies, and is wrapped in our API,
+output limit, error type, fuzz target and conformance tests like our own code.
+Today only Brotli qualifies: Dropbox's `brotli-decompressor` and `brotli`, ports
+of Google's C implementation. Zstandard's official implementation is C, and the
+pure-Rust ones are community projects, so we write it. Reference tools and
+reference crates are used by the test harness (`tests/`, `conformance/`) only,
+never by the shipped crate.
 
 **P2 — Hostile input is normal.** `#![forbid(unsafe_code)]`. Every decoder takes
 an output limit. Malformed, truncated or oversized input is an `Error`, never a
@@ -61,7 +75,7 @@ target.
 One-shot helpers sit on top.
 
 **P5 — Feature per format.** One crate, `otf-compress`. Each format is a Cargo
-feature, so a user of zlib does not compile Brotli's 122 KB dictionary.
+feature, so a user of zlib does not compile Brotli or its dependencies.
 
 **P6 — Stable API.** Format modules (`deflate`, `gzip`, `lzw`, `brotli`, `zstd`,
 …) share the same shape: `decompress(data, limit)`, a streaming decoder, and for
@@ -101,8 +115,8 @@ gzip framing (RFC 1952, multi-member) over the existing deflate. PackBits
 including multi-member files and every header flag.
 
 ### C2 — Brotli decode
-RFC 7932: prefix codes, context modelling, distances and window, the static
-dictionary (122,784 bytes) and its 121 transforms, every meta-block type.
+RFC 7932, through Dropbox's `brotli-decompressor` (P1), wrapped in our API: the
+output limit, streaming with bounded memory, our `Error`.
 
 **Done when**
 - The reference test vectors decode exactly.
@@ -119,8 +133,9 @@ mode, decodes exactly, and the reference test vectors pass.
 **Unlocks:** HTTP `zstd` in ES-Runtime, zstd in TIFF and zip.
 
 ### C4 — Brotli encode
-For ES-Runtime HTTP responses. Output decodes with the `brotli` tool; size and
-speed against it are recorded.
+For ES-Runtime HTTP responses, through Dropbox's `brotli` (P1), qualities 0–11
+and every window size. Output decodes with the `brotli` tool; size and speed
+against it are recorded.
 
 ### C5 — Zstandard encode
 Same gates as C4, against the `zstd` tool.
@@ -148,4 +163,4 @@ LZMA / xz, bzip2 — when ES-Runtime's archives need them.
 | Q-01 | MSRV | 1.85, the lowest of its consumers (Pixels) |
 | Q-02 | How long `otf-pixels-compress` stays as a re-export | One Pixels release, then deprecate |
 | ~~Q-03~~ | ~~`no_std` + `alloc` support~~ | **Closed:** yes, from C0 (P7); the consumer does the I/O |
-| Q-04 | The Brotli dictionary comes from google/brotli (MIT) and RFC 7932 | Embed it as data with its licence note in `NOTICE` |
+| ~~Q-04~~ | ~~Embedding the Brotli dictionary~~ | **Closed:** Dropbox's crates carry it (P1) |
