@@ -69,6 +69,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   per-block choice of predefined, RLE or custom tables, and stored or RLE
   blocks where those are smaller. Decoded by the `zstd` tool and libzstd at
   every level. Fuzz target `zstd_roundtrip`.
+- Release setup: `release.toml` and its generated workflow, publishing
+  `otf-compress` to crates.io with tags `otf-compress@<version>` and notes from
+  this changelog; a `NOTICE` for the RFC 8878 tables.
 - Benchmarks against zlib, libzstd, `weezl` and Dropbox's Brotli
   (`docs/BENCHMARKS.md`, `tsr bench`), per P8.
 - `Xxh64`, the 64-bit xxHash, beside `Crc32` and `Adler32`.

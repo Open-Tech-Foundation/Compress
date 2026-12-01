@@ -196,4 +196,4 @@ requires all of them. Tasks are defined in `tasks.toml` and run with
 
 ## License
 
-Apache-2.0 — see [LICENSE](LICENSE).
+Apache-2.0 — see [LICENSE](LICENSE) and [NOTICE](NOTICE).

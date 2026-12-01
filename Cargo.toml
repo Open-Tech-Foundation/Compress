@@ -10,7 +10,7 @@ repository = "https://github.com/Open-Tech-Foundation/Compress"
 authors = ["The OpenTF Authors"]
 categories = ["compression", "no-std", "encoding"]
 keywords = ["deflate", "zlib", "lzw", "compression", "no_std"]
-exclude = ["/fuzz", "/docs", "/scripts", "/.github", "/AGENTS.md", "/tasks.toml"]
+exclude = ["/fuzz", "/docs", "/scripts", "/.github", "/conformance", "/AGENTS.md", "/tasks.toml", "/release.toml"]
 
 # P1: no dependencies, except pure-Rust crates from a top-tier provider,
 # proven in its production, with `unsafe` off, behind that format's feature.

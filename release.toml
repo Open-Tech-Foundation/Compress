@@ -1,0 +1,31 @@
+adapters = ["crates.io"]
+tag_format = "{name}@{version}"
+provider = "github"
+default_branch = "main"
+changelog_strategy = "curated"
+changelog_scope = "root"
+github_release_notes = "curated-changelog"
+
+[hooks]
+
+# Changes here never reach the published crate (see `exclude` in Cargo.toml,
+# and tests/ only run with the reference tools), so they need no release.
+[publish.ignore_paths]
+otf-compress = [
+    "**/*.md",
+    "tests/**",
+    "conformance/**",
+    "fuzz/**",
+    "scripts/**",
+    ".github/**",
+    "tasks.toml",
+]
+
+[[package]]
+name = "otf-compress"
+adapter = "crates.io"
+mode = "publish"
+matrix = false
+command = ""
+artifacts = ""
+manifest = "Cargo.toml"
