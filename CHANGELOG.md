@@ -69,6 +69,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   per-block choice of predefined, RLE or custom tables, and stored or RLE
   blocks where those are smaller. Decoded by the `zstd` tool and libzstd at
   every level. Fuzz target `zstd_roundtrip`.
+- Benchmarks against zlib, libzstd, `weezl` and Dropbox's Brotli
+  (`docs/BENCHMARKS.md`, `tsr bench`), per P8.
 - `Xxh64`, the 64-bit xxHash, beside `Crc32` and `Adler32`.
 
 ### Changed

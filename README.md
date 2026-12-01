@@ -49,6 +49,8 @@ same shape: `decompress(data, limit)`, a streaming `Decoder` with `push` and
 | Brotli | Google's test vectors; the `brotli` tool both ways at every quality and window; Dropbox's encoder byte for byte |
 | Zstandard | libzstd and the `zstd` tool, both ways, at every level; long mode and trained dictionaries; the zstd repository's golden files |
 
+Performance against the references is in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+
 ## Development
 
 Every check CI runs is a [`tsr`](https://tsr.opentechf.org/) task in

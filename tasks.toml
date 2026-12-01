@@ -56,6 +56,11 @@ run = "./conformance/fetch-vectors.sh && cargo test --release --manifest-path co
 [tasks.msrv]
 run = "rustup toolchain install 1.85 --profile minimal && cargo +1.85 check --all-features"
 
+# P8: size and speed against the reference implementations, as Markdown for
+# docs/BENCHMARKS.md. Local only: shared CI runners make timings noise.
+[tasks.bench]
+run = "./conformance/fetch-vectors.sh && cargo run --release --manifest-path conformance/Cargo.toml --bin bench"
+
 # A short run per target: a regression gate, not a discovery campaign. Any
 # crash fails it. Needs cargo-fuzz and nightly.
 [tasks.fuzz]
