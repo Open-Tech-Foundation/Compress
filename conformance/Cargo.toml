@@ -1,0 +1,21 @@
+# Conformance against other implementations: popular crates and system
+# libraries. Outside the published package and its own workspace, so none of
+# these reach a user of otf-compress (P1).
+[package]
+name = "otf-compress-conformance"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[dependencies]
+otf-compress = { path = "..", features = ["std"] }
+# The reference zlib, in C, rather than flate2's default Rust backend.
+flate2 = { version = "1", default-features = false, features = ["zlib"] }
+# The LZW crate behind the `image`, `gif` and `tiff` crates.
+weezl = "0.1"
+
+[workspace]
+members = ["."]
+
+[profile.release]
+debug = 1

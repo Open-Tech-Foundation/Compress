@@ -10,9 +10,11 @@
 //! the test says so and does nothing; `OTF_REQUIRE_REFERENCE=1` (as CI sets)
 //! makes that a failure.
 //!
-//! Inputs stay below the point where the table fills: there libtiff emits a
-//! clear at 4094 entries where we continue to 4096, a choice both decoders
-//! accept and which this test does not cover.
+//! Inputs stay below 10,000 bytes. From there libtiff checks its compression
+//! ratio every 10,000 input bytes (`CHECK_GAP`) and may clear early when it
+//! worsens: an encoder heuristic outside the specification, which we do not
+//! copy. Below it, both follow TIFF 6.0 §13 exactly, including the clear when
+//! the table reaches entry 4094.
 
 #![cfg(feature = "lzw")]
 #![allow(
@@ -101,12 +103,13 @@ fn libtiff_encode(inputs: &[Vec<u8>]) -> Option<Vec<Vec<u8>>> {
 #[test]
 fn tiff_lzw_matches_libtiff_byte_for_byte() {
     // Every length to 3000 crosses each code width boundary, and with it the
-    // case where the end code lands exactly on one. 3000 codes keep the table
-    // below the 4094 entries where libtiff's clear policy differs from ours.
+    // case where the end code lands exactly on one. The longer inputs fill
+    // the table, some several times, and so cover the clear at entry 4094.
     let mut seed = 0x1357_9BDF_u32;
     let mut inputs = Vec::new();
-    for len in 1..=3000 {
-        for alphabet in [2_u32, 256] {
+    let lengths = (1..=3000).chain((3001..10_000).step_by(37)).chain([9_999]);
+    for len in lengths {
+        for alphabet in [2_u32, 16, 256] {
             inputs.push(
                 (0..len)
                     .map(|_| {

@@ -20,6 +20,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   every level, and TIFF-dialect LZW against libtiff's encoder byte for byte.
 - Fuzz targets `inflate` (moved, now also checking streaming against one-shot)
   and `lzw_decode` (new).
+- `conformance/`, a separate unpublished crate testing against other
+  implementations: LZW both ways against `weezl` in both dialects and every GIF
+  width, deflate and zlib both ways against the C zlib at every level.
+- PDF LZW against Ghostscript's `LZWEncode`/`LZWDecode`: both ways, and byte
+  for byte until the table can fill.
 - `tsr` tasks and CI: fmt, clippy, tests, docs, every feature combination, a
   `no_std` target build, MSRV 1.85 and fuzzing.
 
@@ -39,3 +44,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   decoder that reads the end code rejected the stream. The encoder now widens
   before the end code as libtiff does. Found by the new `lzw_decode` fuzz target;
   the bug was in `otf-pixels-compress` too.
+- LZW in MSB-first order now clears the table when it reaches entry 4094, as
+  TIFF 6.0 §13 requires ("If we wait any longer to write the ClearCode, the
+  decompressor might try to interpret the ClearCode as a 13-bit code"). It
+  used all 4096 entries, which lenient decoders accept. Output now matches
+  libtiff byte for byte across table resets.

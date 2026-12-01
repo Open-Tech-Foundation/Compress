@@ -68,6 +68,10 @@ const fn widen_at(width: u32, order: BitOrder) -> u16 {
 /// The largest table any dialect can reach.
 const MAX_CODES: usize = 1 << MAX_WIDTH;
 
+/// The table size at which an early-change (TIFF, PDF) encoder must clear:
+/// one more entry and its decoder would widen past [`MAX_WIDTH`].
+const EARLY_CHANGE_LIMIT: usize = MAX_CODES - 2;
+
 /// Reads variable-width codes from a byte stream.
 #[derive(Debug)]
 struct CodeReader<'a> {
@@ -462,6 +466,21 @@ impl LzwEncoder {
                 if next > widen_at(width, self.order) && width < MAX_WIDTH {
                     width += 1;
                 }
+                // TIFF 6.0 §13: "As soon as we use entry 4094, we write out a
+                // (12-bit) ClearCode. (If we wait any longer to write the
+                // ClearCode, the decompressor might try to interpret the
+                // ClearCode as a 13-bit code.)" With early change, a decoder
+                // holding 4095 entries wants a 13th bit. So in that dialect
+                // the clear follows the entry that brings `next` to 4094, and
+                // the pending byte goes out as a 9-bit code after it — the
+                // spec's second option, and what libtiff does. GIF has no
+                // early change and lets the encoder fill all 4096 entries.
+                if self.order.early_change() && usize::from(next) == EARLY_CHANGE_LIMIT {
+                    writer.push(clear, width);
+                    table.clear();
+                    width = self.minimum_width + 1;
+                    next = end + 1;
+                }
             } else {
                 // The table is full: reset, exactly as the decoder will when
                 // it sees the clear code.
@@ -839,5 +858,50 @@ mod tests {
                 round_trip(BitOrder::LsbFirst, 8, &data);
             }
         }
+    }
+
+    /// TIFF 6.0 §13: in the early-change dialect the encoder clears as soon
+    /// as the table reaches entry 4094, so no code needs a 13th bit.
+    #[test]
+    fn early_change_clears_at_entry_4094() {
+        // Every pair of distinct bytes is new, so each code adds an entry and
+        // the table fills after a known number of codes.
+        let data: Vec<u8> = (0..20_000_u32)
+            .map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8)
+            .collect();
+        let encoded = LzwEncoder::tiff().encode(&data);
+        // Walk the codes as a decoder would and record the table size at
+        // every clear after the first.
+        let mut reader = CodeReader::new(&encoded, BitOrder::MsbFirst);
+        let (mut width, mut next, mut first) = (9_u32, 258_u16, true);
+        let mut clears_at = Vec::new();
+        while let Some(code) = reader.next(width) {
+            match code {
+                256 => {
+                    if !first || next != 258 {
+                        clears_at.push(next);
+                    }
+                    (width, next, first) = (9, 258, true);
+                }
+                257 => break,
+                _ => {
+                    if !first {
+                        next += 1;
+                    }
+                    first = false;
+                    if next >= widen_at(width, BitOrder::MsbFirst) && width < MAX_WIDTH {
+                        width += 1;
+                    }
+                }
+            }
+        }
+        assert!(!clears_at.is_empty(), "the input never filled the table");
+        // The decoder has defined one fewer entry than the encoder when the
+        // clear arrives, so it sees 4093.
+        assert!(
+            clears_at.iter().all(|&n| n == 4093),
+            "clears at {clears_at:?}"
+        );
+        round_trip(BitOrder::MsbFirst, 8, &data);
     }
 }

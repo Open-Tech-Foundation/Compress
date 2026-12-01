@@ -20,7 +20,7 @@ run = "cargo fmt --all --check"
 run = "cargo clippy --all-targets --all-features"
 
 # Includes the reference comparisons: zlib needs `python3`, LZW needs Pillow
-# with libtiff. Missing either is a failure here, not a skip.
+# with libtiff and Ghostscript. A missing tool is a failure here, not a skip.
 [tasks.test]
 run = "cargo test --lib --tests"
 env = { OTF_REQUIRE_REFERENCE = "1" }
@@ -44,6 +44,12 @@ run = "cargo clippy --all-targets --no-default-features && cargo clippy --all-ta
 # P7: the crate builds for a target with no `std` at all.
 [tasks.nostd]
 run = "rustup target add thumbv7em-none-eabi && cargo build --target thumbv7em-none-eabi --no-default-features && cargo build --target thumbv7em-none-eabi"
+
+# Conformance against other implementations: zlib, weezl, and the reference
+# crates each format adds. A separate crate, so its dependencies never reach
+# a user (P1). Needs a C compiler for the C libraries it binds.
+[tasks.conformance]
+run = "cd conformance && cargo test --release"
 
 # The declared `rust-version` is a promise about consuming the library.
 [tasks.msrv]

@@ -25,6 +25,7 @@ jobs:
         with:
           python-version: '3.x'
       - run: pip install pillow
+      - run: sudo apt-get update && sudo apt-get install -y ghostscript
       - uses: ./.github/actions/setup-tsr
       - run: tsr test
       - run: tsr test:doc
@@ -55,6 +56,18 @@ jobs:
       - uses: ./.github/actions/setup-tsr
       - run: tsr features
       - run: tsr nostd
+
+  conformance:
+    name: conformance against other implementations
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: conformance
+      - uses: ./.github/actions/setup-tsr
+      - run: tsr conformance
 
   msrv:
     name: msrv (1.85)
