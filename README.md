@@ -19,7 +19,7 @@
 
 ## Goals
 
-- **Pure Rust, no dependencies**, `#![forbid(unsafe_code)]`.
+- **Pure Rust, no dependencies, `no_std`**: the caller does the I/O. `#![forbid(unsafe_code)]`.
 - **Safe on hostile input**: every decoder takes an output limit, so a
   decompression bomb is an error, and malformed data is an error, never a panic.
 - **One crate, a feature per format**: take only what you use.

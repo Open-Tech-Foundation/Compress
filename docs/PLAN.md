@@ -67,7 +67,13 @@ feature, so a user of zlib does not compile Brotli's 122 KB dictionary.
 …) share the same shape: `decompress(data, limit)`, a streaming decoder, and for
 formats with an encoder, `compress(data, level)`.
 
-**P7 — Performance is measured.** Benchmarks against zlib, `brotli` and `zstd`
+**P7 — `no_std` + `alloc`.** The crate never does I/O; the caller reads and
+writes, and hands over bytes or chunks. It builds without `std`, so it works in
+embedded, wasm and kernels too. `std` is an optional feature for conveniences
+only (e.g. `std::io` adapters); no format needs it. CI builds for a `no_std`
+target.
+
+**P8 — Performance is measured.** Benchmarks against zlib, `brotli` and `zstd`
 from the first release of each format; the gap is recorded, not guessed.
 
 ---
@@ -78,7 +84,8 @@ Each phase ends with a release that a consumer can adopt.
 
 ### C0 — Move from `otf-pixels-compress`
 Move deflate, zlib, LZW and the checksums with their tests and the inflate fuzz
-target. Keep the current API names working.
+target. Keep the current API names working, and make the crate `no_std` + `alloc` (P7):
+the old code only needs `std` for the error trait (`core::error::Error`) and in tests.
 
 **Done when**
 - `otf-compress` 0.1.0 passes every test the old crate had.
@@ -140,5 +147,5 @@ LZMA / xz, bzip2 — when ES-Runtime's archives need them.
 |---|---|---|
 | Q-01 | MSRV | 1.85, the lowest of its consumers (Pixels) |
 | Q-02 | How long `otf-pixels-compress` stays as a re-export | One Pixels release, then deprecate |
-| Q-03 | `no_std` + `alloc` support | Design for it, ship it later if a consumer asks |
+| ~~Q-03~~ | ~~`no_std` + `alloc` support~~ | **Closed:** yes, from C0 (P7); the consumer does the I/O |
 | Q-04 | The Brotli dictionary comes from google/brotli (MIT) and RFC 7932 | Embed it as data with its licence note in `NOTICE` |

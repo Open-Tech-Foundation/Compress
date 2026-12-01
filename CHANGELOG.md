@@ -11,4 +11,4 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Project plan (`docs/PLAN.md`): scope, principles and phases C0–C5, from
   moving `otf-pixels-compress` to Brotli and Zstandard.
-- README and agent rules.
+- README and agent rules. The crate is `no_std` + `alloc`; the caller does the I/O.
