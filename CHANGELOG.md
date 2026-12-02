@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- The `brotli`-tool test passed each flag's value joined to it (`-q0`), which
+  the tool rejects; it now passes them as separate arguments (`-q 0`).
+
 ## [0.2.0] - 2026-12-02
 
 ### Changed
@@ -52,8 +57,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- The `brotli`-tool test passed each flag's value joined to it (`-q0`), which
-  the tool rejects; it now passes them as separate arguments (`-q 0`).
 - The deflate encoder writes dynamic Huffman blocks, with lazy matching from
   level 4: each block of up to 16K symbols is dynamic, fixed or stored,
   whichever is smallest. Output is now within ±0.2% of zlib's at levels 6 and
