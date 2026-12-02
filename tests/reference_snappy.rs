@@ -1,9 +1,10 @@
 //! Snappy against Google's C++ library (`libsnappy`), through its C API
 //! from Python's `ctypes`, so neither the crate nor its tests need `unsafe`
 //! or a binding. Both ways on every sample, encodings byte for byte (against
-//! libsnappy 1.2 or later; see `BYTES_SINCE`), and a differential run over
-//! corrupted streams: whatever libsnappy accepts we accept with the same
-//! output, and whatever it rejects we reject.
+//! a portable build of libsnappy 1.2 or later, when asked for; see
+//! `we_decode_libsnappy_and_encode_byte_for_byte_as_it_does`), and a
+//! differential run over corrupted streams: whatever libsnappy accepts we
+//! accept with the same output, and whatever it rejects we reject.
 
 #![cfg(feature = "snappy")]
 #![allow(
@@ -154,6 +155,9 @@ fn libsnappy_decodes_ours() {
 /// The first libsnappy whose output ours matches byte for byte. 1.2 raised
 /// `kMaxHashTableBits` from 14 to 15, doubling the hash table: older ones
 /// find different matches, equally valid, and we follow the current one.
+/// The build matters too: compiled for SSE4.2 (as Ubuntu 26.04's is),
+/// libsnappy hashes with the CRC32 instruction, and again finds other
+/// matches. Ours is the portable hash, a multiply.
 const BYTES_SINCE: (u32, u32) = (1, 2);
 
 /// The file the loaded libsnappy came from, whose name carries its version;
@@ -184,12 +188,15 @@ fn versions_are_read_from_library_file_names() {
     assert_eq!(parse_version(""), None);
 }
 
-/// We decode libsnappy's output, and ours is the same, byte for byte: the
-/// encoder follows `CompressFragment` exactly, hash and table size included.
-/// Against a libsnappy older than `BYTES_SINCE` only the decoding is checked,
-/// unless `OTF_REQUIRE_LIBSNAPPY_BYTES` is set, which makes an old (or
-/// unknown) version a failure, so the CI job that runs the byte comparison
-/// cannot quietly stop running it.
+/// We decode libsnappy's output, and, with `OTF_REQUIRE_LIBSNAPPY_BYTES`
+/// set, ours is the same, byte for byte: the encoder follows the portable
+/// `CompressFragment` exactly, hash and table size included. Neither the
+/// version nor the hash a library was built with can be asked of it, so the
+/// bytes are compared only where the variable says the libsnappy installed
+/// is a portable 1.2 or later: CI's Debian 13 job (`tsr test:snappy-bytes`),
+/// whose build flags have no SSE4.2. There an old or unknown version is a
+/// failure, so that job cannot quietly stop comparing. Elsewhere only the
+/// decoding is checked.
 #[test]
 fn we_decode_libsnappy_and_encode_byte_for_byte_as_it_does() {
     let samples = samples();
@@ -198,18 +205,16 @@ fn we_decode_libsnappy_and_encode_byte_for_byte_as_it_does() {
     };
     let path = libsnappy_path();
     let version = path.as_deref().and_then(parse_version);
-    let strict = std::env::var_os("OTF_REQUIRE_LIBSNAPPY_BYTES").is_some();
-    // An unknown version is compared: a current library is the likelier.
-    let bytes = version.is_none_or(|v| v >= BYTES_SINCE);
+    let bytes = std::env::var_os("OTF_REQUIRE_LIBSNAPPY_BYTES").is_some();
     assert!(
-        !strict || version.is_some_and(|v| v >= BYTES_SINCE),
+        !bytes || version.is_some_and(|v| v >= BYTES_SINCE),
         "OTF_REQUIRE_LIBSNAPPY_BYTES is set but libsnappy is {version:?}, \
          older than {BYTES_SINCE:?} or unknown"
     );
     if !bytes {
         eprintln!(
-            "libsnappy {version:?} predates {BYTES_SINCE:?}: checking decoding only, \
-             not the bytes"
+            "OTF_REQUIRE_LIBSNAPPY_BYTES is not set: checking decoding only, not the \
+             bytes, against libsnappy {version:?}, whose build is unknown"
         );
     }
     for (i, (data, theirs)) in samples.iter().zip(theirs).enumerate() {

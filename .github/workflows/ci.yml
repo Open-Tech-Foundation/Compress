@@ -30,9 +30,10 @@ jobs:
       - run: tsr test
       - run: tsr test:doc
 
-  # Ubuntu's libsnappy is 1.1, whose encoder finds different (equally valid)
-  # matches than 1.2's, which ours follows; `test` checks only decoding
-  # against it. Debian 13 ships 1.2, so the byte comparison runs here.
+  # Ubuntu 26.04's libsnappy is built for SSE4.2 and hashes with the CRC32
+  # instruction, so it finds different (equally valid) matches than the
+  # portable build, which ours follows; `test` checks only decoding. Debian
+  # 13 ships a portable 1.2, so the byte comparison runs here.
   snappy-bytes:
     name: libsnappy 1.2, byte for byte
     runs-on: ubuntu-latest
