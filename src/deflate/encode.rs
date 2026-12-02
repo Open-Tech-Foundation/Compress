@@ -7,15 +7,14 @@
 //!
 //! # Strategy
 //!
-//! Level 0 emits stored blocks. Levels 1–9 run LZ77 over a hash chain of
-//! three-byte prefixes and emit fixed-Huffman blocks. The level controls how
-//! far back the matcher searches, trading time for ratio.
-//!
-//! Fixed Huffman rather than dynamic is a deliberate simplification: dynamic
-//! tables would compress better, but they are a second encoder to get right,
-//! and every conforming decoder accepts fixed blocks. The `Encoder` trait
-//! boundary makes a later dynamic-table implementation a drop-in, exactly as
-//! ADR-0004 makes whole codecs swappable.
+//! Level 0 emits stored blocks. Levels 1–9 run LZ77 over hash chains of
+//! three-byte prefixes in a 32 KiB ring, lazily from level 4 (a match waits a
+//! byte if the next position starts a longer one), and the level sets how
+//! far the chains are searched. The symbols go out in blocks of up to 16K,
+//! each as whichever of dynamic Huffman, fixed Huffman and stored is smallest
+//! by exact bit count. Dynamic codes are optimal under the format's 15-bit
+//! limit (7 for the code-length code), by package-merge, and always complete,
+//! so no decoder needs RFC 1951's allowance for a lone one-bit code.
 
 use alloc::{format, vec, vec::Vec};
 
@@ -163,6 +162,15 @@ const MIN_MATCH: usize = 3;
 const WINDOW: usize = 32768;
 /// Hash table size; a power of two so the mask is cheap.
 const HASH_SIZE: usize = 1 << 15;
+/// Symbols per block: as zlib's default, enough for the code to fit the data,
+/// few enough that it can change as the data does.
+const BLOCK_SYMBOLS: usize = 16 * 1024;
+/// The longest a stored block can be.
+const MAX_STORED: usize = 65535;
+/// The order in which code-length code lengths are sent (§3.2.7).
+const CODE_LENGTH_ORDER: [usize; 19] = [
+    16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
+];
 
 /// Find the length code and extra bits for a match length.
 fn length_code(length: usize) -> Option<(u16, u32, u32)> {
@@ -198,7 +206,400 @@ fn hash3(data: &[u8], at: usize) -> usize {
     ((a << 10) ^ (b << 5) ^ c) & (HASH_SIZE - 1)
 }
 
+/// How many bytes match at `a` and `b` (`b > a`), up to `MAX_MATCH` and the
+/// end of `data`, compared eight at a time.
+fn match_length(data: &[u8], a: usize, b: usize) -> usize {
+    let limit = (data.len() - b).min(MAX_MATCH);
+    let (Some(x), Some(y)) = (data.get(a..a + limit), data.get(b..b + limit)) else {
+        return 0;
+    };
+    let mut n = 0;
+    for (p, q) in x.chunks_exact(8).zip(y.chunks_exact(8)) {
+        let (Ok(p), Ok(q)) = (<[u8; 8]>::try_from(p), <[u8; 8]>::try_from(q)) else {
+            break;
+        };
+        let diff = u64::from_le_bytes(p) ^ u64::from_le_bytes(q);
+        if diff != 0 {
+            return n + (diff.trailing_zeros() / 8) as usize;
+        }
+        n += 8;
+    }
+    n + x
+        .get(n..)
+        .unwrap_or(&[])
+        .iter()
+        .zip(y.get(n..).unwrap_or(&[]))
+        .take_while(|(p, q)| p == q)
+        .count()
+}
+
+/// Hash chains over the 32 KiB window: `head` holds the latest position
+/// (+1) per hash, `prev` the one before it in a ring the size of the window,
+/// so memory is fixed whatever the input's length.
+struct Matcher {
+    head: Vec<u32>,
+    prev: Vec<u32>,
+    inserted: usize,
+    depth: usize,
+}
+
+impl Matcher {
+    fn new(depth: usize) -> Self {
+        Self {
+            head: vec![0; HASH_SIZE],
+            prev: vec![0; WINDOW],
+            inserted: 0,
+            depth,
+        }
+    }
+
+    /// Insert every position before `end` not yet inserted.
+    fn insert_to(&mut self, data: &[u8], end: usize) {
+        while self.inserted < end && self.inserted + MIN_MATCH <= data.len() {
+            let at = self.inserted;
+            if let Some(slot) = self.head.get_mut(hash3(data, at)) {
+                if let Some(link) = self.prev.get_mut(at & (WINDOW - 1)) {
+                    *link = *slot;
+                }
+                *slot = at as u32 + 1;
+            }
+            self.inserted += 1;
+        }
+        self.inserted = self.inserted.max(end);
+    }
+
+    /// The longest match at `at`, as (length, distance); length 0 for none.
+    fn best(&mut self, data: &[u8], at: usize) -> (usize, usize) {
+        self.insert_to(data, at);
+        if at + MIN_MATCH > data.len() {
+            return (0, 0);
+        }
+        let lowest = at.saturating_sub(WINDOW - 1);
+        let mut candidate = self.head.get(hash3(data, at)).copied().unwrap_or(0) as usize;
+        let (mut best, mut distance) = (0, 0);
+        let mut tries = self.depth;
+        while candidate > 0 && tries > 0 {
+            let position = candidate - 1;
+            // Chains strictly decrease within the window; anything else is a
+            // stale ring entry from beyond it.
+            if position < lowest || position >= at {
+                break;
+            }
+            tries -= 1;
+            let length = match_length(data, position, at);
+            if length > best {
+                best = length;
+                distance = at - position;
+                if best >= MAX_MATCH {
+                    break;
+                }
+            }
+            candidate = self.prev.get(position & (WINDOW - 1)).copied().unwrap_or(0) as usize;
+        }
+        if best < MIN_MATCH {
+            (0, 0)
+        } else {
+            (best, distance)
+        }
+    }
+}
+
+/// One symbol of the LZ77 parse: a literal byte, or a match.
+#[derive(Debug, Clone, Copy)]
+enum Token {
+    Literal(u8),
+    Match { length: u16, distance: u16 },
+}
+
+/// Parse `data` into tokens, with lazy matching when `lazy`: a match is
+/// deferred one byte if the next position starts a longer one.
+fn tokenize(data: &[u8], depth: usize, lazy: bool) -> Vec<Token> {
+    let mut matcher = Matcher::new(depth);
+    let mut tokens = Vec::with_capacity(data.len() / 3 + 16);
+    let mut at = 0;
+    while at < data.len() {
+        let (mut length, mut distance) = matcher.best(data, at);
+        if length == 0 {
+            tokens.push(Token::Literal(data.get(at).copied().unwrap_or(0)));
+            at += 1;
+            continue;
+        }
+        while lazy && length < MAX_MATCH {
+            let (next, next_distance) = matcher.best(data, at + 1);
+            if next <= length {
+                break;
+            }
+            tokens.push(Token::Literal(data.get(at).copied().unwrap_or(0)));
+            at += 1;
+            length = next;
+            distance = next_distance;
+        }
+        tokens.push(Token::Match {
+            length: length as u16,
+            distance: distance as u16,
+        });
+        at += length;
+    }
+    tokens
+}
+
+/// Canonical codes for `lengths` (§3.2.2), as (code, length) per symbol.
+fn canonical(lengths: &[u8]) -> Vec<(u32, u32)> {
+    let mut count = [0_u32; 16];
+    for &l in lengths {
+        if let Some(c) = count.get_mut(usize::from(l)) {
+            *c += 1;
+        }
+    }
+    count[0] = 0;
+    let mut next = [0_u32; 16];
+    let mut code = 0;
+    for (slot, &previous) in next.iter_mut().skip(1).zip(&count) {
+        code = (code + previous) << 1;
+        *slot = code;
+    }
+    lengths
+        .iter()
+        .map(|&l| {
+            let l = usize::from(l);
+            let Some(slot) = next.get_mut(l).filter(|_| l > 0) else {
+                return (0, 0);
+            };
+            let c = *slot;
+            *slot += 1;
+            (c, l as u32)
+        })
+        .collect()
+}
+
+/// Optimal lengths no longer than `limit` for `counts`, always with at
+/// least two codes so the code is complete: RFC 1951 lets a lone distance
+/// code be one bit, but a complete code needs no decoder to allow that.
+fn code_lengths(counts: &[u32], limit: u32) -> Vec<u8> {
+    let mut counts = counts.to_vec();
+    let used = counts.iter().filter(|&&c| c > 0).count();
+    for slot in counts
+        .iter_mut()
+        .filter(|c| **c == 0)
+        .take(2_usize.saturating_sub(used))
+    {
+        *slot = 1;
+    }
+    crate::huffman_lengths::lengths(&counts, limit)
+}
+
+/// The code-length sequence for `lengths`, run-length coded (§3.2.7):
+/// (symbol 0–18, extra value, extra bits).
+fn run_length(lengths: &[u8]) -> Vec<(u8, u8, u8)> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while let Some(&l) = lengths.get(i) {
+        let run = lengths
+            .get(i..)
+            .unwrap_or(&[])
+            .iter()
+            .take_while(|&&x| x == l)
+            .count();
+        if l == 0 && run >= 3 {
+            let take = run.min(138);
+            out.push(if take >= 11 {
+                (18, (take - 11) as u8, 7)
+            } else {
+                (17, (take - 3) as u8, 3)
+            });
+            i += take;
+        } else if l != 0 && run >= 4 {
+            // The length once, then repeats of it in runs of 3–6.
+            out.push((l, 0, 0));
+            let mut left = run - 1;
+            while left >= 3 {
+                let take = left.min(6);
+                out.push((16, (take - 3) as u8, 2));
+                left -= take;
+            }
+            for _ in 0..left {
+                out.push((l, 0, 0));
+            }
+            i += run;
+        } else {
+            out.push((l, 0, 0));
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Count one more of `symbol`.
+fn bump(counts: &mut [u32], symbol: usize) {
+    if let Some(c) = counts.get_mut(symbol) {
+        *c += 1;
+    }
+}
+
+/// A block's symbols and the input bytes they cover.
+struct Block<'a> {
+    tokens: &'a [Token],
+    bytes: &'a [u8],
+    last: bool,
+}
+
+/// Write one block as whichever of stored, fixed and dynamic is smallest.
+fn write_block(writer: &mut BitWriter, block: &Block<'_>) -> Result<()> {
+    // Symbol frequencies, with the end-of-block code.
+    let mut lit = [0_u32; 286];
+    let mut dist = [0_u32; 30];
+    let mut extra_bits = 0_u64;
+    for token in block.tokens {
+        match *token {
+            Token::Literal(b) => bump(&mut lit, usize::from(b)),
+            Token::Match { length, distance } => {
+                let (code, _, eb) = length_code(usize::from(length)).ok_or_else(|| {
+                    Error::malformed("deflate", "no length code for a computed match")
+                })?;
+                let (dcode, _, deb) = distance_code(usize::from(distance)).ok_or_else(|| {
+                    Error::malformed("deflate", "no distance code for a computed match")
+                })?;
+                bump(&mut lit, usize::from(code));
+                bump(&mut dist, usize::from(dcode));
+                extra_bits += u64::from(eb + deb);
+            }
+        }
+    }
+    bump(&mut lit, 256);
+
+    // Dynamic: the codes, their run-length-coded lengths and its own code.
+    let lit_lengths = code_lengths(&lit, 15);
+    let dist_lengths = code_lengths(&dist, 15);
+    let hlit = lit_lengths
+        .iter()
+        .rposition(|&l| l > 0)
+        .map_or(257, |i| (i + 1).max(257));
+    let hdist = dist_lengths
+        .iter()
+        .rposition(|&l| l > 0)
+        .map_or(1, |i| i + 1);
+    let mut all = lit_lengths.get(..hlit).unwrap_or(&[]).to_vec();
+    all.extend_from_slice(dist_lengths.get(..hdist).unwrap_or(&[]));
+    let runs = run_length(&all);
+    let mut cl_counts = [0_u32; 19];
+    for &(symbol, _, _) in &runs {
+        bump(&mut cl_counts, usize::from(symbol));
+    }
+    let cl_lengths = code_lengths(&cl_counts, 7);
+    let hclen = CODE_LENGTH_ORDER
+        .iter()
+        .rposition(|&s| cl_lengths.get(s).is_some_and(|&l| l > 0))
+        .map_or(4, |i| (i + 1).max(4));
+    let weighted = |counts: &[u32], lengths: &[u8]| -> u64 {
+        counts
+            .iter()
+            .zip(lengths)
+            .map(|(&c, &l)| u64::from(c) * u64::from(l))
+            .sum()
+    };
+    let header = 5
+        + 5
+        + 4
+        + 3 * hclen as u64
+        + runs
+            .iter()
+            .map(|&(s, _, eb)| {
+                u64::from(cl_lengths.get(usize::from(s)).copied().unwrap_or(0)) + u64::from(eb)
+            })
+            .sum::<u64>();
+    let dynamic =
+        3 + header + weighted(&lit, &lit_lengths) + weighted(&dist, &dist_lengths) + extra_bits;
+
+    // Fixed: the RFC's code.
+    let fixed_lit: Vec<u8> = (0..286_u16)
+        .map(|s| fixed_literal_code(s).1 as u8)
+        .collect();
+    let fixed = 3
+        + weighted(&lit, &fixed_lit)
+        + 5 * dist.iter().map(|&c| u64::from(c)).sum::<u64>()
+        + extra_bits;
+
+    // Stored: byte-aligned, five bytes of framing per 64 KiB.
+    let stored_blocks = block.bytes.len().div_ceil(MAX_STORED).max(1) as u64;
+    let stored = 8 * block.bytes.len() as u64 + stored_blocks * (3 + 7 + 32);
+
+    if stored < dynamic.min(fixed) {
+        let mut chunks = block.bytes.chunks(MAX_STORED).peekable();
+        if block.bytes.is_empty() {
+            writer.write(u32::from(block.last), 1);
+            writer.write(0, 2);
+            writer.align();
+            writer.out.extend_from_slice(&[0, 0, 0xFF, 0xFF]);
+        }
+        while let Some(chunk) = chunks.next() {
+            writer.write(u32::from(block.last && chunks.peek().is_none()), 1);
+            writer.write(0, 2);
+            writer.align();
+            let len = chunk.len() as u16;
+            writer.out.extend_from_slice(&len.to_le_bytes());
+            writer.out.extend_from_slice(&(!len).to_le_bytes());
+            writer.out.extend_from_slice(chunk);
+        }
+        return Ok(());
+    }
+
+    writer.write(u32::from(block.last), 1);
+    let (lit_codes, dist_codes) = if dynamic < fixed {
+        writer.write(2, 2);
+        writer.write((hlit - 257) as u32, 5);
+        writer.write((hdist - 1) as u32, 5);
+        writer.write((hclen - 4) as u32, 4);
+        for &s in CODE_LENGTH_ORDER.iter().take(hclen) {
+            writer.write(u32::from(cl_lengths.get(s).copied().unwrap_or(0)), 3);
+        }
+        let cl_codes = canonical(&cl_lengths);
+        for &(symbol, extra, eb) in &runs {
+            let (code, len) = cl_codes.get(usize::from(symbol)).copied().unwrap_or((0, 0));
+            writer.write_code(code, len);
+            if eb > 0 {
+                writer.write(u32::from(extra), u32::from(eb));
+            }
+        }
+        (canonical(&lit_lengths), canonical(&dist_lengths))
+    } else {
+        writer.write(1, 2);
+        let lit_codes = (0..286_u16).map(fixed_literal_code).collect();
+        let dist_codes = (0..30_u32).map(|d| (d, 5)).collect();
+        (lit_codes, dist_codes)
+    };
+    let code = |codes: &Vec<(u32, u32)>, s: usize| codes.get(s).copied().unwrap_or((0, 0));
+    for token in block.tokens {
+        match *token {
+            Token::Literal(b) => {
+                let (c, l) = code(&lit_codes, usize::from(b));
+                writer.write_code(c, l);
+            }
+            Token::Match { length, distance } => {
+                let (lcode, extra, eb) = length_code(usize::from(length)).unwrap_or((257, 0, 0));
+                let (c, l) = code(&lit_codes, usize::from(lcode));
+                writer.write_code(c, l);
+                if eb > 0 {
+                    writer.write(extra, eb);
+                }
+                let (dcode, dextra, deb) =
+                    distance_code(usize::from(distance)).unwrap_or((0, 0, 0));
+                let (c, l) = code(&dist_codes, usize::from(dcode));
+                writer.write_code(c, l);
+                if deb > 0 {
+                    writer.write(dextra, deb);
+                }
+            }
+        }
+    }
+    let (c, l) = code(&lit_codes, 256);
+    writer.write_code(c, l);
+    Ok(())
+}
+
 /// Compress `data` into a raw DEFLATE stream.
+///
+/// Each block of up to 16K symbols is written as whichever of dynamic
+/// Huffman, fixed Huffman and stored is smallest.
 ///
 /// # Errors
 ///
@@ -208,115 +609,40 @@ pub fn deflate(data: &[u8], level: Level) -> Result<Vec<u8>> {
     if level == Level::NONE {
         return Ok(deflate_stored(data));
     }
+    let tokens = tokenize(data, level.search_depth(), level.get() >= 4);
     let mut writer = BitWriter::default();
-    // One fixed-Huffman block for the whole input. Block splitting would
-    // improve ratio on heterogeneous data; it does not affect correctness.
-    writer.write(1, 1); // BFINAL
-    writer.write(1, 2); // BTYPE = 01, fixed Huffman
-
-    // `head[hash]` is the most recent position with that hash; `prev[pos]` is
-    // the previous position in the same chain. Together they form the standard
-    // hash-chain matcher.
-    let mut head = vec![usize::MAX; HASH_SIZE];
-    let mut prev = vec![usize::MAX; data.len().max(1)];
-    let depth = level.search_depth();
-
-    let mut position = 0;
-    while position < data.len() {
-        let (mut best_length, mut best_distance) = (0_usize, 0_usize);
-
-        if position + MIN_MATCH <= data.len() {
-            let bucket = hash3(data, position);
-            let mut candidate = head.get(bucket).copied().unwrap_or(usize::MAX);
-            let limit = position.saturating_sub(WINDOW);
-            let mut tries = depth;
-
-            while candidate != usize::MAX && candidate >= limit && tries > 0 {
-                tries -= 1;
-                let length = match_length(data, candidate, position);
-                if length > best_length {
-                    best_length = length;
-                    best_distance = position - candidate;
-                    if best_length >= MAX_MATCH {
-                        break;
-                    }
-                }
-                let next = prev.get(candidate).copied().unwrap_or(usize::MAX);
-                // Chains must strictly decrease, or a corrupt chain could loop.
-                if next >= candidate {
-                    break;
-                }
-                candidate = next;
-            }
-        }
-
-        if best_length >= MIN_MATCH {
-            let (code, extra, extra_bits) = length_code(best_length).ok_or_else(|| {
-                Error::malformed("deflate", "no length code for a computed match")
-            })?;
-            let (literal_code, literal_bits) = fixed_literal_code(code);
-            writer.write_code(literal_code, literal_bits);
-            if extra_bits > 0 {
-                writer.write(extra, extra_bits);
-            }
-            let (dcode, dextra, dextra_bits) = distance_code(best_distance).ok_or_else(|| {
-                Error::malformed("deflate", "no distance code for a computed match")
-            })?;
-            // Distance codes use a fixed 5-bit code in fixed-Huffman blocks.
-            writer.write_code(u32::from(dcode), 5);
-            if dextra_bits > 0 {
-                writer.write(dextra, dextra_bits);
-            }
-            // Insert every position the match covers, so later matches can
-            // start inside it.
-            for offset in 0..best_length {
-                insert(data, &mut head, &mut prev, position + offset);
-            }
-            position += best_length;
-        } else {
-            let byte = data.get(position).copied().unwrap_or(0);
-            let (code, bits) = fixed_literal_code(u16::from(byte));
-            writer.write_code(code, bits);
-            insert(data, &mut head, &mut prev, position);
-            position += 1;
-        }
+    let mut at = 0;
+    let mut chunks = tokens.chunks(BLOCK_SYMBOLS).peekable();
+    if tokens.is_empty() {
+        write_block(
+            &mut writer,
+            &Block {
+                tokens: &[],
+                bytes: &[],
+                last: true,
+            },
+        )?;
     }
-
-    // End-of-block.
-    let (code, bits) = fixed_literal_code(256);
-    writer.write_code(code, bits);
+    while let Some(chunk) = chunks.next() {
+        let covered: usize = chunk
+            .iter()
+            .map(|t| match *t {
+                Token::Literal(_) => 1,
+                Token::Match { length, .. } => usize::from(length),
+            })
+            .sum();
+        let bytes = data.get(at..at + covered).unwrap_or(&[]);
+        write_block(
+            &mut writer,
+            &Block {
+                tokens: chunk,
+                bytes,
+                last: chunks.peek().is_none(),
+            },
+        )?;
+        at += covered;
+    }
     Ok(writer.finish())
-}
-
-/// Record `at` in the hash chains.
-fn insert(data: &[u8], head: &mut [usize], prev: &mut [usize], at: usize) {
-    if at + MIN_MATCH > data.len() {
-        return;
-    }
-    let bucket = hash3(data, at);
-    let Some(slot) = head.get_mut(bucket) else {
-        return;
-    };
-    if let Some(chain) = prev.get_mut(at) {
-        *chain = *slot;
-    }
-    *slot = at;
-}
-
-/// How many bytes match between `candidate` and `position`.
-fn match_length(data: &[u8], candidate: usize, position: usize) -> usize {
-    let available = data.len() - position;
-    let max = available.min(MAX_MATCH);
-    let mut length = 0;
-    while length < max {
-        let a = data.get(candidate + length).copied();
-        let b = data.get(position + length).copied();
-        if a.is_none() || a != b {
-            break;
-        }
-        length += 1;
-    }
-    length
 }
 
 /// Emit `data` as stored (uncompressed) blocks.
@@ -539,5 +865,129 @@ mod tests {
         for _ in 0..5 {
             assert_eq!(zlib_compress(&data, Level::BEST).unwrap(), first);
         }
+    }
+
+    /// RFC 1951 §3.2.2's example: lengths (3, 3, 3, 3, 3, 2, 4, 4) give
+    /// codes 010, 011, 100, 101, 110, 00, 1110, 1111.
+    #[test]
+    fn canonical_codes_follow_the_rfc_example() {
+        let codes = canonical(&[3, 3, 3, 3, 3, 2, 4, 4]);
+        let expected = [
+            (0b010, 3),
+            (0b011, 3),
+            (0b100, 3),
+            (0b101, 3),
+            (0b110, 3),
+            (0b00, 2),
+            (0b1110, 4),
+            (0b1111, 4),
+        ];
+        assert_eq!(codes, expected);
+    }
+
+    /// Expand a run-length-coded sequence as a decoder does.
+    fn expand(runs: &[(u8, u8, u8)]) -> Vec<u8> {
+        let mut out: Vec<u8> = Vec::new();
+        for &(symbol, extra, _) in runs {
+            match symbol {
+                16 => {
+                    let last = *out.last().unwrap();
+                    out.extend(core::iter::repeat_n(last, 3 + usize::from(extra)));
+                }
+                17 => out.extend(core::iter::repeat_n(0, 3 + usize::from(extra))),
+                18 => out.extend(core::iter::repeat_n(0, 11 + usize::from(extra))),
+                l => out.push(l),
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn run_length_coding_round_trips_at_its_boundaries() {
+        for zeros in [1, 2, 3, 10, 11, 138, 139, 150, 300] {
+            for repeats in [1, 3, 4, 7, 8, 9, 20] {
+                let mut lengths = vec![5_u8; repeats];
+                lengths.extend(vec![0; zeros]);
+                lengths.extend([7, 7, 8]);
+                let runs = run_length(&lengths);
+                assert_eq!(expand(&runs), lengths, "{repeats} repeats, {zeros} zeros");
+                for &(symbol, extra, bits) in &runs {
+                    assert!(symbol <= 18 && (bits == 0 || u32::from(extra) < 1 << bits));
+                    let range = match symbol {
+                        16 => 3..=6,
+                        17 => 3..=10,
+                        18 => 11..=138,
+                        _ => continue,
+                    };
+                    let base = if symbol == 18 { 11 } else { 3 };
+                    assert!(range.contains(&(base + usize::from(extra))));
+                }
+            }
+        }
+    }
+
+    /// The first block's type, from its header bits.
+    fn block_type(packed: &[u8]) -> u8 {
+        packed[0] >> 1 & 3
+    }
+
+    #[test]
+    fn each_block_takes_the_smallest_form() {
+        let text = b"a text with repeats, a text with repeats, and a few others. ".repeat(200);
+        assert_eq!(
+            block_type(&deflate(&text, Level::DEFAULT).unwrap()),
+            2,
+            "dynamic for text"
+        );
+        assert_eq!(
+            block_type(&deflate(b"abc", Level::DEFAULT).unwrap()),
+            1,
+            "fixed for a few bytes"
+        );
+        let mut state = 0x2545_F491_4F6C_DD1D_u64;
+        let noise: Vec<u8> = (0..5000)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state >> 32) as u8
+            })
+            .collect();
+        let packed = deflate(&noise, Level::DEFAULT).unwrap();
+        assert_eq!(block_type(&packed), 0, "stored for noise");
+        assert!(packed.len() <= noise.len() + 5);
+        for data in [&text[..], b"abc", &noise[..], b""] {
+            assert_eq!(
+                inflate_to(&deflate(data, Level::BEST).unwrap(), data.len()).unwrap(),
+                data
+            );
+        }
+    }
+
+    #[test]
+    fn many_blocks_and_long_runs_round_trip() {
+        // Enough symbols for several blocks, and data whose statistics change.
+        let mut data = Vec::new();
+        for round in 0..6_u32 {
+            data.extend((0..30_000_u32).map(|i| ((i * (round + 3)) % (17 + round * 40)) as u8));
+            data.extend(vec![round as u8; 5000]);
+        }
+        for level in 1..=9 {
+            let packed = deflate(&data, Level::new(level).unwrap()).unwrap();
+            assert_eq!(
+                inflate_to(&packed, data.len()).unwrap(),
+                data,
+                "level {level}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_matcher_holds_a_fixed_window() {
+        let matcher = Matcher::new(16);
+        assert_eq!(
+            (matcher.head.len(), matcher.prev.len()),
+            (HASH_SIZE, WINDOW)
+        );
     }
 }

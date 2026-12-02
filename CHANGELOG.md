@@ -46,6 +46,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The deflate encoder writes dynamic Huffman blocks, with lazy matching from
+  level 4: each block of up to 16K symbols is dynamic, fixed or stored,
+  whichever is smallest. Output is now within ±0.2% of zlib's at levels 6 and
+  9 and 2–5% smaller at level 1, where it was 19–30% larger on text; zlib and
+  gzip gain it too. Its hash chains are a fixed 32 KiB ring rather than eight
+  bytes per input byte. Fuzz target `deflate_roundtrip`.
 - Zstandard decoding is 20–28% faster: every read of an entropy-coded
   stream now loads eight bytes in one step when they are all present, rather
   than through a variable-length copy. libzstd's lead in decoding falls from

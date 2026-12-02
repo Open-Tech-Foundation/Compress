@@ -1,0 +1,149 @@
+//! gzip (RFC 1952): one or more members, each a header, a deflate stream, and
+//! a CRC-32 and length trailer.
+//!
+//! Decoding reads every member and verifies every trailer; the output is the
+//! members' contents concatenated, as `gzip -d` produces. Bytes after the
+//! last member that do not begin another member are an error, not ignored:
+//! a gzip file is a series of members and nothing else (§2.2).
+//!
+//! ```
+//! use otf_compress::{deflate::Level, gzip};
+//!
+//! let packed = gzip::compress(b"hello hello hello", Level::DEFAULT)?;
+//! assert_eq!(gzip::decompress(&packed, 1024)?, b"hello hello hello");
+//! # Ok::<(), otf_compress::Error>(())
+//! ```
+
+use alloc::{format, vec::Vec};
+
+use crate::checksum::Crc32;
+use crate::deflate::{Inflater, Level};
+use crate::{Error, Result};
+
+const ID1: u8 = 0x1F;
+const ID2: u8 = 0x8B;
+/// CM 8, the only compression method defined.
+const DEFLATE: u8 = 8;
+
+const FTEXT: u8 = 0x01;
+const FHCRC: u8 = 0x02;
+const FEXTRA: u8 = 0x04;
+const FNAME: u8 = 0x08;
+const FCOMMENT: u8 = 0x10;
+/// §2.3.1.2: "A compliant decompressor must give an error indication if any
+/// reserved bit is non-zero".
+const RESERVED: u8 = 0xE0;
+
+/// The longest file name or comment accepted, so that a header cannot make a
+/// streaming decoder buffer without bound. The format sets no limit; no
+/// real file comes near this one.
+pub const MAX_FIELD: usize = 64 * 1024;
+
+/// The first piece of a member's body fed to the inflater, and the most.
+const FIRST_FEED: usize = 64;
+const MAX_FEED: usize = 64 * 1024;
+
+/// OS value 255, "unknown" (§2.3.1).
+pub const OS_UNKNOWN: u8 = 255;
+
+/// A member header (§2.3.1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Header {
+    /// FTEXT: the content is probably text. Advisory only.
+    pub text: bool,
+    /// Modification time, in seconds since the Unix epoch; 0 for none.
+    pub mtime: u32,
+    /// Extra flags: 2 for maximum compression, 4 for fastest.
+    pub xfl: u8,
+    /// The operating system the file was made on; [`OS_UNKNOWN`] for none.
+    pub os: u8,
+    /// FEXTRA: the extra field's bytes (at most 65,535).
+    pub extra: Option<Vec<u8>>,
+    /// FNAME: the original file name, ISO 8859-1, without its terminator.
+    pub name: Option<Vec<u8>>,
+    /// FCOMMENT: a comment, ISO 8859-1, without its terminator.
+    pub comment: Option<Vec<u8>>,
+    /// FHCRC: whether the header carries (or should carry) a CRC-16.
+    pub header_crc: bool,
+}
+
+impl Default for Header {
+    fn default() -> Self {
+        Self {
+            text: false,
+            mtime: 0,
+            xfl: 0,
+            os: OS_UNKNOWN,
+            extra: None,
+            name: None,
+            comment: None,
+            header_crc: false,
+        }
+    }
+}
+
+/// Compress `data` as a single member with a default header.
+///
+/// # Errors
+///
+/// Returns [`Error`] only if `data` is too large to describe.
+pub fn compress(data: &[u8], level: Level) -> Result<Vec<u8>> {
+    let xfl = match level.get() {
+        9 => 2,
+        0 | 1 => 4,
+        _ => 0,
+    };
+    compress_with(
+        data,
+        level,
+        &Header {
+            xfl,
+            ..Header::default()
+        },
+    )
+}
+
+/// Compress `data` as a single member with `header`.
+///
+/// # Errors
+///
+/// Returns [`Error`] if the name or comment contains a zero byte or is longer
+/// than [`MAX_FIELD`], or the extra field is longer than 65,535 bytes.
+pub fn compress_with(data: &[u8], level: Level, header: &Header) -> Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(data.len() / 2 + 64);
+    let flag = |set: bool, bit: u8| if set { bit } else { 0 };
+    let flags = flag(header.text, FTEXT)
+        | flag(header.header_crc, FHCRC)
+        | flag(header.extra.is_some(), FEXTRA)
+        | flag(header.name.is_some(), FNAME)
+        | flag(header.comment.is_some(), FCOMMENT);
+    out.extend_from_slice(&[ID1, ID2, DEFLATE, flags]);
+    out.extend_from_slice(&header.mtime.to_le_bytes());
+    out.extend_from_slice(&[header.xfl, header.os]);
+    if let Some(extra) = &header.extra {
+        let len = u16::try_from(extra.len())
+            .map_err(|_| Error::argument("gzip", "the extra field is longer than 65,535 bytes"))?;
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(extra);
+    }
+    for (field, what) in [(&header.name, "file name"), (&header.comment, "comment")] {
+        if let Some(text) = field {
+            if text.contains(&0) {
+                return Err(Error::argument(
+                    "gzip",
+                    format!("the {what} contains a zero byte"),
+                ));
+            }
+            if text.len() > MAX_FIELD {
+                return Err(Error::argument(
+                    "gzip",
+                    format!("the {what} is longer than {MAX_FIELD} bytes"),
+                ));
+            }
+            out.extend_from_slice(text);
+            out.push(0);
+        }
+    }
+    if header.header_crc {
+        let crc = Crc32::of(&out);
+        out.extend_from_slice(&(crc as

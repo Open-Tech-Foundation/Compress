@@ -15,6 +15,6 @@ seconds="${1:-120}"
 target="$(rustc +nightly -vV | sed -n 's/^host: //p')"
 cd "$(dirname "$0")/../fuzz"
 
-for fuzz_target in inflate lzw_decode gzip_decode rle_decode brotli_decode brotli_roundtrip zstd_decode zstd_roundtrip streaming_state; do
+for fuzz_target in inflate deflate_roundtrip lzw_decode gzip_decode rle_decode brotli_decode brotli_roundtrip zstd_decode zstd_roundtrip streaming_state; do
     cargo +nightly fuzz run --target "$target" "$fuzz_target" -- -max_total_time="$seconds"
 done

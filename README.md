@@ -83,15 +83,16 @@ compressing and decompressing. The full table is in
 
 | Format | Setting | **Compress** | Reference |
 | --- | --- | --- | --- |
-| Zstandard | level 3 | 145,814 B · 62 / 280 MB/s | libzstd: 141,024 B · 193 / 1,071 MB/s |
-| Zstandard | level 19 | 129,721 B · 7 / 319 MB/s | libzstd: 121,336 B · 5 / 1,064 MB/s |
-| zlib | level 6 | 179,921 B · 14 / 221 MB/s | zlib: 144,904 B · 26 / 304 MB/s |
-| LZW (TIFF) | — | 218,261 B · 107 / 121 MB/s | `weezl`: 218,379 B · 65 / 181 MB/s |
-| Brotli | quality 5 | 133,997 B · 32 / 489 MB/s | Dropbox `brotli`: identical, as it is the same codec |
+| Zstandard | level 3 | 145,814 B · 61 / 277 MB/s | libzstd: 141,024 B · 183 / 1,021 MB/s |
+| Zstandard | level 19 | 129,721 B · 7 / 328 MB/s | libzstd: 121,336 B · 4 / 1,064 MB/s |
+| zlib | level 6 | 144,716 B · 16 / 216 MB/s | zlib: 144,904 B · 26 / 300 MB/s |
+| LZW (TIFF) | — | 218,261 B · 106 / 124 MB/s | `weezl`: 218,379 B · 63 / 176 MB/s |
+| Brotli | quality 5 | 133,997 B · 31 / 491 MB/s | Dropbox `brotli`: identical, as it is the same codec |
 
-Zstandard's sizes are close to libzstd's, but libzstd is still several times
-faster. The deflate encoder writes only fixed Huffman blocks, so its output
-is 19–30% larger than zlib's on text. Both are the next things to improve.
+Sizes are within a few percent of the references, and deflate's match
+zlib's. Speed is where the gap is: libzstd decodes 3–6× faster than our
+Zstandard and zlib encodes about twice as fast as our deflate. Those are the
+next things to improve.
 
 ## Install
 
@@ -120,7 +121,7 @@ encoding are separate features because the encoder is much larger to build.
 
 | Format | Decode | Encode |
 | --- | --- | --- |
-| **Deflate, zlib** (RFC 1951, 1950) | Streaming, Adler-32 checked | Levels 0–9, fixed Huffman blocks |
+| **Deflate, zlib** (RFC 1951, 1950) | Streaming, Adler-32 checked | Levels 0–9; each block dynamic, fixed or stored, whichever is smallest |
 | **gzip** (RFC 1952) | Multi-member; every header field parsed and verified, header CRC included | Any header: name, comment, extra, mtime, header CRC |
 | **LZW** | GIF (LSB-first), TIFF and PDF (MSB-first, early change) | Both dialects; TIFF output byte-identical to libtiff |
 | **PackBits** | TIFF and Apple | About 1% smaller than libtiff's over the test corpus |

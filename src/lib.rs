@@ -66,6 +66,8 @@ mod checksum;
 pub mod deflate;
 #[cfg(feature = "gzip")]
 pub mod gzip;
+#[cfg(any(feature = "deflate", feature = "zstd"))]
+mod huffman_lengths;
 #[cfg(any(feature = "deflate", feature = "brotli", feature = "zstd"))]
 mod lifecycle;
 #[cfg(feature = "lzw")]
