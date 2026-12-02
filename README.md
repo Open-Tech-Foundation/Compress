@@ -218,15 +218,17 @@ projects today. Each switches over as the formats it needs are released:
 
 ```sh
 tsr ci            # fmt, clippy, tests, docs, feature combinations
-tsr conformance   # cross-check against zlib, libzstd, weezl and Brotli's vectors
+tsr conformance   # cross-check against zlib, libzstd, liblz4, weezl, snap, lz4_flex and Brotli's vectors
 tsr nostd         # build for a target with no std at all
 tsr fuzz          # a short run of every fuzz target (nightly + cargo-fuzz)
 tsr bench         # size and speed against the references
 ```
 
 The tests drive reference tools when they are installed: `gzip`, `zstd`,
-`brotli`, Ghostscript, and Python with Pillow for zlib and libtiff. CI
-requires all of them. Tasks are defined in `tasks.toml` and run with
+`brotli`, `lz4`, Ghostscript, and Python, with Pillow for zlib and libtiff
+and `ctypes` for libsnappy, liblz4 and libxxhash. CI requires all of them;
+locally, a missing one skips its tests unless `OTF_REQUIRE_REFERENCE` is
+set. Tasks are defined in `tasks.toml` and run with
 [tsr](https://tsr.opentechf.org).
 
 ## License

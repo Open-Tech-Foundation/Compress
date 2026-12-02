@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-02
+
 ### Added
 
 - Streaming encoders for deflate, zlib and gzip (`deflate::Encoder`,
@@ -55,7 +57,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and `Xxh64`.
 - `docs/PLAN.md` gains phases C6–C11: streaming encoders, Snappy, LZ4,
   Zstandard flush and dictionaries, xz and bzip2, and integration features.
-
 - `LzwDecoder::with_early_change` and `LzwEncoder::with_early_change` select
   when the code width grows, independently of the bit order. PDF streams with
   `/EarlyChange 0` now decode, with `LzwDecoder::tiff().with_early_change(false)`;
