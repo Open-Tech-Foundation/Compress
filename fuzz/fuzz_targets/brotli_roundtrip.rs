@@ -14,7 +14,10 @@ fuzz_target!(|input: &[u8]| {
     let Some((&[q, w, c], data)) = input.split_first_chunk::<3>() else {
         return;
     };
-    let options = Options { quality: Quality::new(q % 10).unwrap(), window_bits: 10 + w % 9 };
+    let options = Options {
+        quality: Quality::new(q % 10).unwrap(),
+        window_bits: 10 + w % 9,
+    };
     let mut encoder = Encoder::new(&options).unwrap();
     let mut packed = Vec::new();
     for (i, piece) in data.chunks(usize::from(c).max(1) * 16).enumerate() {

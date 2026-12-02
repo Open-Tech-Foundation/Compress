@@ -44,6 +44,9 @@ use crate::checksum::Adler32;
 /// amount of already-emitted output that must stay reachable.
 const WINDOW: usize = 32 * 1024;
 
+/// The streaming decoders drain the inflater's output every this many bytes.
+pub(crate) const DRAIN: usize = 64 * 1024;
+
 /// How much consumed input [`BitReader::compact`] lets accumulate before
 /// dropping it.
 const COMPACT_AT: usize = 64 * 1024;
@@ -141,6 +144,12 @@ impl BitReader {
     /// Whole bytes in `bits` are real input; a partial byte is the padding
     /// that ends a DEFLATE stream. Forgetting the former is how a trailer
     /// comes to look one byte short.
+    /// How many whole bytes [`BitReader::drain_unconsumed`] would return.
+    #[cfg_attr(not(feature = "gzip"), allow(dead_code, reason = "used by gzip"))]
+    fn unconsumed_len(&self) -> usize {
+        self.data.len().saturating_sub(self.position) + (self.count / 8) as usize
+    }
+
     fn drain_unconsumed(&mut self) -> Vec<u8> {
         // Realign first. Mid-byte, `bits` holds the tail of a partially read
         // byte in its low positions, so popping eight bits from the low end
@@ -471,10 +480,11 @@ enum State {
     BlockHeader,
     /// Inside a stored block with `remaining` bytes still to copy.
     Stored { remaining: usize, last: bool },
-    /// Inside a Huffman-coded block.
+    /// Inside a Huffman-coded block: `tables` is `None` for the fixed
+    /// code, which the inflater builds once and shares, or the block's own
+    /// dynamic tables.
     Coded {
-        literals: Box<Huffman>,
-        distances: Box<Huffman>,
+        tables: Option<Box<(Huffman, Huffman)>>,
         last: bool,
     },
     /// The final block has ended.
@@ -491,6 +501,10 @@ enum State {
 pub struct Inflater {
     reader: BitReader,
     state: State,
+    /// The fixed-code tables, once a fixed block has needed them.
+    fixed: Option<Box<(Huffman, Huffman)>>,
+    /// Pending output at which decoding pauses (see `decode_bounded`).
+    yield_at: usize,
     /// Retained history plus not-yet-drained output.
     window: Vec<u8>,
     /// Index into `window` of the first byte not yet handed to the caller.
@@ -507,6 +521,8 @@ impl Inflater {
         Self {
             reader: BitReader::default(),
             state: State::BlockHeader,
+            fixed: None,
+            yield_at: usize::MAX,
             window: Vec::new(),
             pending: 0,
             produced: 0,
@@ -547,6 +563,13 @@ impl Inflater {
 
     /// Take back compressed bytes that were fed in but are not part of the
     /// DEFLATE stream — for zlib, that is the Adler-32 trailer.
+    /// How many fed bytes have not been consumed yet: once the stream ends,
+    /// exactly what [`Inflater::drain_unconsumed_input`] returns.
+    #[cfg_attr(not(feature = "gzip"), allow(dead_code, reason = "used by gzip"))]
+    pub(crate) fn unconsumed_input(&self) -> usize {
+        self.reader.unconsumed_len()
+    }
+
     pub(crate) fn drain_unconsumed_input(&mut self) -> Vec<u8> {
         self.reader.drain_unconsumed()
     }
@@ -576,9 +599,36 @@ impl Inflater {
     /// exceeding the limit, or for a stream that ended mid-symbol after
     /// [`Inflater::end_of_input`].
     pub fn decode(&mut self) -> Result<()> {
+        self.decode_bounded(usize::MAX).map(|_| ())
+    }
+
+    /// Decode everything the buffered input allows into `out`, draining every
+    /// [`DRAIN`] bytes, so the inflater holds no more than its window and one
+    /// drain's worth however far the input expands.
+    pub(crate) fn decode_into(&mut self, out: &mut Vec<u8>) -> Result<()> {
+        loop {
+            let paused = self.decode_bounded(DRAIN)?;
+            out.extend_from_slice(&self.take_output());
+            if !paused {
+                return Ok(());
+            }
+        }
+    }
+
+    /// Decode until the input runs out or at least `max_pending` bytes of
+    /// output wait to be taken; returns whether it paused for the latter.
+    ///
+    /// The streaming decoders drain between calls, which bounds what the
+    /// inflater holds however far one push expands (deflate allows about
+    /// 1000:1).
+    pub(crate) fn decode_bounded(&mut self, max_pending: usize) -> Result<bool> {
+        self.yield_at = max_pending;
         loop {
             if matches!(self.state, State::Done) {
-                return Ok(());
+                return Ok(false);
+            }
+            if self.window.len() - self.pending >= max_pending {
+                return Ok(true);
             }
             let at = self.reader.checkpoint();
             match self.step() {
@@ -588,7 +638,7 @@ impl Inflater {
                 }
                 Err(Halt::NeedInput) => {
                     self.reader.restore(at);
-                    return Ok(());
+                    return Ok(false);
                 }
                 Err(Halt::Fatal(error)) => return Err(error),
             }
@@ -619,16 +669,20 @@ impl Inflater {
                             last,
                         }
                     }
-                    1 => State::Coded {
-                        literals: Box::new(fixed_literal_table()?),
-                        distances: Box::new(fixed_distance_table()?),
-                        last,
-                    },
+                    1 => {
+                        // Built on the first fixed block only: input made
+                        // of many tiny fixed blocks would otherwise cost a
+                        // table build per ten bits.
+                        if self.fixed.is_none() {
+                            self.fixed =
+                                Some(Box::new((fixed_literal_table()?, fixed_distance_table()?)));
+                        }
+                        State::Coded { tables: None, last }
+                    }
                     2 => {
-                        let (literals, distances) = read_dynamic_tables(&mut self.reader)?;
+                        let tables = read_dynamic_tables(&mut self.reader)?;
                         State::Coded {
-                            literals: Box::new(literals),
-                            distances: Box::new(distances),
+                            tables: Some(Box::new(tables)),
                             last,
                         }
                     }
@@ -680,18 +734,24 @@ impl Inflater {
             window,
             produced,
             limit,
+            fixed,
+            pending,
+            yield_at,
             ..
         } = self;
-        let State::Coded {
-            literals,
-            distances,
-            last,
-        } = state
-        else {
+        let State::Coded { tables, last } = state else {
+            return Ok(());
+        };
+        let Some((literals, distances)) = tables.as_deref().or(fixed.as_deref()) else {
             return Ok(());
         };
         let mut progressed = false;
         loop {
+            // Pause mid-block once enough output waits, so a caller that
+            // drains between calls bounds what is held.
+            if progressed && window.len() - *pending >= *yield_at {
+                return Ok(());
+            }
             let at = reader.checkpoint();
             match decode_symbol(reader, literals, distances, window, produced, *limit) {
                 Ok(true) => progressed = true,
@@ -933,6 +993,7 @@ pub fn inflate_to(data: &[u8], limit: usize) -> Result<Vec<u8>> {
 /// verifying it costs nothing extra and does not require retaining the output.
 #[derive(Debug)]
 pub struct ZlibStream {
+    life: crate::lifecycle::Lifecycle,
     header: Vec<u8>,
     inflater: Inflater,
     adler: Adler32,
@@ -947,6 +1008,7 @@ impl ZlibStream {
     pub fn new(limit: usize) -> Self {
         Self {
             header: Vec::with_capacity(2),
+            life: crate::lifecycle::Lifecycle::default(),
             inflater: Inflater::new(limit),
             adler: Adler32::new(),
             trailer: Vec::with_capacity(4),
@@ -956,11 +1018,43 @@ impl ZlibStream {
 
     /// Supply more compressed bytes and return whatever they decoded to.
     ///
+    /// An empty `data` returns nothing. After an error, every call returns
+    /// that error again; after [`Self::finish`], more input is an error.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error`] for malformed input, output beyond the
+    /// limit, input after `finish`, or an earlier error.
+    pub fn push(&mut self, data: &[u8]) -> Result<Vec<u8>> {
+        if let Some(answer) = self.life.before_push(data, "zlib") {
+            return answer;
+        }
+        let result = self.push_inner(data);
+        self.life.record(result, false)
+    }
+
+    /// Declare the input over and return the last of the output. Calling it
+    /// again returns nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error`] if the input ended early or was invalid, or
+    /// for an earlier error.
+    pub fn finish(&mut self) -> Result<Vec<u8>> {
+        if let Some(answer) = self.life.before_finish() {
+            return answer;
+        }
+        let result = self.finish_inner();
+        self.life.record(result, true)
+    }
+
+    /// Supply more compressed bytes and return whatever they decoded to.
+    ///
     /// # Errors
     ///
     /// Returns [`Error`] for a bad header, an unsupported
     /// compression method, or any DEFLATE error.
-    pub fn push(&mut self, mut data: &[u8]) -> Result<Vec<u8>> {
+    fn push_inner(&mut self, mut data: &[u8]) -> Result<Vec<u8>> {
         // The two-byte header must be complete before anything else happens,
         // and it may itself be split across feeds.
         while self.header.len() < 2 {
@@ -980,8 +1074,8 @@ impl ZlibStream {
         }
 
         self.inflater.feed(data);
-        self.inflater.decode()?;
-        let out = self.inflater.take_output();
+        let mut out = Vec::new();
+        self.inflater.decode_into(&mut out)?;
         self.adler.update(&out);
 
         // Anything the deflate stream did not consume is the trailer. Taking
@@ -1009,7 +1103,7 @@ impl ZlibStream {
     ///
     /// Returns [`Error`] if the stream ended mid-symbol, if
     /// the trailer is missing, or if the Adler-32 does not match.
-    pub fn finish(&mut self) -> Result<Vec<u8>> {
+    fn finish_inner(&mut self) -> Result<Vec<u8>> {
         if self.ended {
             return Ok(Vec::new());
         }
@@ -1021,8 +1115,8 @@ impl ZlibStream {
             ));
         }
         self.inflater.end_of_input();
-        self.inflater.decode()?;
-        let out = self.inflater.take_output();
+        let mut out = Vec::new();
+        self.inflater.decode_into(&mut out)?;
         self.adler.update(&out);
         if !self.inflater.is_finished() {
             return Err(truncated());
@@ -1489,5 +1583,76 @@ mod tests {
             "produced {} bytes",
             inflater.produced()
         );
+    }
+
+    /// Streaming memory: after each push and drain, the inflater holds its
+    /// 32 KiB window and at most the push plus `2 × COMPACT_AT` of input,
+    /// however long the stream.
+    #[test]
+    fn streaming_memory_is_bounded() {
+        let data: Vec<u8> = (0..3_000_000_u32)
+            .map(|i| (i.wrapping_mul(2_654_435_761) >> 26) as u8 ^ (i >> 9) as u8)
+            .collect();
+        let packed = crate::deflate::zlib_compress(&data, crate::deflate::Level::FAST).unwrap();
+        let raw = &packed[2..packed.len() - 4];
+        for chunk in [1_000, 100_000] {
+            let mut inflater = Inflater::new(data.len());
+            let mut total = 0;
+            for piece in raw.chunks(chunk) {
+                inflater.feed(piece);
+                inflater.decode().unwrap();
+                total += inflater.take_output().len();
+                assert!(
+                    inflater.retained() <= WINDOW,
+                    "window {} bytes",
+                    inflater.retained()
+                );
+                let input = inflater.reader.data.len();
+                assert!(
+                    input <= chunk + 2 * COMPACT_AT,
+                    "input {input} bytes with {chunk}-byte pushes"
+                );
+            }
+            inflater.end_of_input();
+            inflater.decode().unwrap();
+            total += inflater.take_output().len();
+            assert_eq!(total, data.len());
+        }
+    }
+
+    /// The worst case for holding output: a small input that expands a
+    /// hundredfold or more, pushed whole. Draining at every pause keeps the inflater to
+    /// its window, one drain's worth and one symbol, however far it expands.
+    #[test]
+    fn bounded_decoding_holds_one_drain() {
+        let data = vec![0_u8; 10 << 20];
+        let packed = crate::deflate::encode::deflate(&data, crate::deflate::Level::BEST).unwrap();
+        // Our fixed-Huffman encoder reaches about 160:1 here.
+        assert!(
+            packed.len() < data.len() / 100,
+            "{} bytes compressed",
+            packed.len()
+        );
+        let mut inflater = Inflater::new(data.len());
+        inflater.feed(&packed);
+        inflater.end_of_input();
+        let mut total = 0;
+        let mut pauses = 0;
+        loop {
+            let paused = inflater.decode_bounded(DRAIN).unwrap();
+            assert!(
+                inflater.window.len() <= WINDOW + DRAIN + 258,
+                "holding {}",
+                inflater.window.len()
+            );
+            total += inflater.take_output().len();
+            pauses += usize::from(paused);
+            if !paused {
+                break;
+            }
+        }
+        assert_eq!(total, data.len());
+        assert!(pauses >= data.len() / DRAIN - 1, "{pauses} pauses");
+        assert!(inflater.is_finished());
     }
 }

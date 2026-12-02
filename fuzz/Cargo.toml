@@ -71,3 +71,10 @@ path = "fuzz_targets/zstd_roundtrip.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "streaming_state"
+path = "fuzz_targets/streaming_state.rs"
+test = false
+doc = false
+bench = false

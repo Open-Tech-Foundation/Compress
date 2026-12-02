@@ -7,7 +7,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- One contract for every streaming decoder (deflate, zlib, gzip, Brotli,
+  Zstandard): `push(&[])` returns nothing; after an error every call returns
+  that error; after `finish`, more input is an error and `finish` again returns
+  nothing. Checked by `tests/streaming_contract.rs` and the new
+  `streaming_state` fuzz target, which also drives random chunk boundaries,
+  empty pushes and calls after the end.
+- `tests/resource_bounds.rs`: decoding work grows linearly with input plus
+  output, checked on inputs built to make per-unit overhead dominate (empty
+  gzip members, deflate and Zstandard blocks, skippable frames, LZW clear
+  codes, Brotli meta-blocks, byte-at-a-time pushes).
+- Memory-bound tests for the deflate, gzip and Zstandard streaming decoders.
+
 ### Fixed
+
+- gzip: many members in one input took quadratic time, as each member's end
+  copied all remaining input; 400 KB of empty members did not finish in five
+  minutes. Now linear (about 70 ms).
+- Streaming decoders held all the output one push expanded to, as well as
+  returning it: deflate, zlib and gzip now drain every 64 KiB, pausing mid-block
+  if need be, and Zstandard block by block, so each holds its window plus one
+  drain's worth however far a push expands.
+- deflate rebuilt the fixed Huffman tables for every fixed block, so input of
+  many tiny blocks cost about 3 µs per 10 bits; they are now built once per
+  stream (about 340× faster on that input).
+- Brotli allocated a 64 KiB output buffer on every `push`; it is now kept, so
+  byte-at-a-time input is about 17× faster.
 
 - Two Zstandard encoder unit tests overflowed `u32` while generating their
   input, which panics in debug builds (`tsr test`); they now use

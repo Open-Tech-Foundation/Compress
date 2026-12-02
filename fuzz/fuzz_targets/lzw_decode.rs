@@ -13,7 +13,11 @@ fuzz_target!(|data: &[u8]| {
     let Some((&selector, data)) = data.split_first() else {
         return;
     };
-    let order = if selector & 0x80 == 0 { BitOrder::LsbFirst } else { BitOrder::MsbFirst };
+    let order = if selector & 0x80 == 0 {
+        BitOrder::LsbFirst
+    } else {
+        BitOrder::MsbFirst
+    };
     let width = 2 + u32::from(selector & 0x0F) % 10; // 2..=11
 
     let Ok(decoder) = LzwDecoder::new(order, width) else {

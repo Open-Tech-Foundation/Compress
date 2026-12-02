@@ -46,6 +46,10 @@ fuzz_target!(|input: &[u8]| {
     match (whole, result) {
         (Ok(out), Ok(())) => assert_eq!(out, streamed, "streaming and one-shot disagree"),
         (Err(_), Err(_)) => {}
-        (whole, streamed) => panic!("one-shot {:?} but streamed {:?}", whole.map(|o| o.len()), streamed),
+        (whole, streamed) => panic!(
+            "one-shot {:?} but streamed {:?}",
+            whole.map(|o| o.len()),
+            streamed
+        ),
     }
 });

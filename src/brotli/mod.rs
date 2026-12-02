@@ -29,7 +29,7 @@ mod heap;
 pub use encode::{Encoder, Options, Quality, compress, compress_with};
 
 use alloc::boxed::Box;
-use alloc::{format, string::String, vec, vec::Vec};
+use alloc::{format, string::String, vec::Vec};
 use core::fmt;
 
 use brotli_decompressor::{BrotliDecompressStream, BrotliResult, BrotliState};
@@ -58,10 +58,14 @@ pub fn decompress(data: &[u8], limit: usize) -> Result<Vec<u8>> {
 /// Memory is bounded by the stream's window (at most 16 MiB under RFC 7932)
 /// and the decoder's tables, not by the length of the output.
 pub struct Decoder {
+    life: crate::lifecycle::Lifecycle,
     state: Box<BrotliState<Heap, Heap, Heap>>,
     produced: usize,
     limit: usize,
     finished: bool,
+    /// Output space, kept between calls: one allocation per decoder, not
+    /// per `push`, so tiny pushes cost no more than their bytes.
+    buffer: Vec<u8>,
 }
 
 impl fmt::Debug for Decoder {
@@ -80,6 +84,8 @@ impl Decoder {
     pub fn new(limit: usize) -> Self {
         Self {
             state: Box::new(BrotliState::new_strict(Heap, Heap, Heap)),
+            life: crate::lifecycle::Lifecycle::default(),
+            buffer: Vec::new(),
             produced: 0,
             limit,
             finished: false,
@@ -94,11 +100,43 @@ impl Decoder {
 
     /// Supply more compressed bytes and return whatever they decoded to.
     ///
+    /// An empty `data` returns nothing. After an error, every call returns
+    /// that error again; after [`Self::finish`], more input is an error.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error`] for malformed input, output beyond the
+    /// limit, input after `finish`, or an earlier error.
+    pub fn push(&mut self, data: &[u8]) -> Result<Vec<u8>> {
+        if let Some(answer) = self.life.before_push(data, "brotli") {
+            return answer;
+        }
+        let result = self.push_inner(data);
+        self.life.record(result, false)
+    }
+
+    /// Declare the input over and return the last of the output. Calling it
+    /// again returns nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error`] if the input ended early or was invalid, or
+    /// for an earlier error.
+    pub fn finish(&mut self) -> Result<Vec<u8>> {
+        if let Some(answer) = self.life.before_finish() {
+            return answer;
+        }
+        let result = self.finish_inner();
+        self.life.record(result, true)
+    }
+
+    /// Supply more compressed bytes and return whatever they decoded to.
+    ///
     /// # Errors
     ///
     /// As [`decompress`], except that truncation is reported by
     /// [`Decoder::finish`].
-    pub fn push(&mut self, data: &[u8]) -> Result<Vec<u8>> {
+    fn push_inner(&mut self, data: &[u8]) -> Result<Vec<u8>> {
         let mut out = Vec::new();
         if data.is_empty() {
             return Ok(out);
@@ -112,7 +150,10 @@ impl Decoder {
             // Never ask for more than one byte past the limit, so exceeding
             // it is detected without producing the excess.
             let room = (self.limit - self.produced).saturating_add(1).min(CHUNK);
-            let mut buffer = vec![0_u8; room];
+            if self.buffer.len() < room {
+                self.buffer.resize(room, 0);
+            }
+            let buffer = self.buffer.get_mut(..room).unwrap_or(&mut []);
             let mut available_out = room;
             let mut output_offset = 0;
             let mut total_out = 0;
@@ -122,7 +163,7 @@ impl Decoder {
                 data,
                 &mut available_out,
                 &mut output_offset,
-                &mut buffer,
+                buffer,
                 &mut total_out,
                 &mut self.state,
             );
@@ -155,7 +196,7 @@ impl Decoder {
     /// # Errors
     ///
     /// Returns [`Error`] if the stream did not reach its end.
-    pub fn finish(&mut self) -> Result<Vec<u8>> {
+    fn finish_inner(&mut self) -> Result<Vec<u8>> {
         if self.finished {
             Ok(Vec::new())
         } else {

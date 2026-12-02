@@ -187,6 +187,7 @@ struct Frame {
 /// the output limit), so memory does not grow with the length of the output.
 #[derive(Debug)]
 pub struct Decoder {
+    life: crate::lifecycle::Lifecycle,
     input: Vec<u8>,
     frame: Option<Frame>,
     /// Bytes of a skippable frame still to skip.
@@ -210,6 +211,7 @@ impl Decoder {
     #[must_use]
     pub fn new(limit: usize) -> Self {
         Self {
+            life: crate::lifecycle::Lifecycle::default(),
             input: Vec::new(),
             frame: None,
             skipping: 0,
@@ -236,18 +238,56 @@ impl Decoder {
 
     /// Supply more compressed bytes and return whatever they decoded to.
     ///
+    /// An empty `data` returns nothing. After an error, every call returns
+    /// that error again; after [`Self::finish`], more input is an error.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error`] for malformed input, output beyond the
+    /// limit, input after `finish`, or an earlier error.
+    pub fn push(&mut self, data: &[u8]) -> Result<Vec<u8>> {
+        if let Some(answer) = self.life.before_push(data, "zstd") {
+            return answer;
+        }
+        let result = self.push_inner(data);
+        self.life.record(result, false)
+    }
+
+    /// Declare the input over and return the last of the output. Calling it
+    /// again returns nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error`] if the input ended early or was invalid, or
+    /// for an earlier error.
+    pub fn finish(&mut self) -> Result<Vec<u8>> {
+        if let Some(answer) = self.life.before_finish() {
+            return answer;
+        }
+        let result = self.finish_inner();
+        self.life.record(result, true)
+    }
+
+    /// Supply more compressed bytes and return whatever they decoded to.
+    ///
     /// # Errors
     ///
     /// As [`decompress`], except that truncation is reported by
     /// [`Decoder::finish`].
-    pub fn push(&mut self, data: &[u8]) -> Result<Vec<u8>> {
+    fn push_inner(&mut self, data: &[u8]) -> Result<Vec<u8>> {
         self.input.extend_from_slice(data);
         let mut at = 0;
+        let mut out = Vec::new();
         while let Some(used) = self.step(at)? {
             at += used;
+            // Hand output over block by block, so the history can be trimmed
+            // to the window during a push that decodes a lot, rather than
+            // holding all of that push's output as well as returning it.
+            out.extend(self.take());
         }
         self.input.drain(..at);
-        Ok(self.take())
+        out.extend(self.take());
+        Ok(out)
     }
 
     /// Declare the input over.
@@ -255,7 +295,7 @@ impl Decoder {
     /// # Errors
     ///
     /// Returns [`Error`] if a frame is incomplete or there was no frame.
-    pub fn finish(&mut self) -> Result<Vec<u8>> {
+    fn finish_inner(&mut self) -> Result<Vec<u8>> {
         if self.frame.is_some() || self.skipping > 0 || !self.input.is_empty() {
             return Err(Error::malformed("zstd", "the input ends inside a frame"));
         }
@@ -897,5 +937,43 @@ mod tests {
         );
         // Formatted, but truncated after its magic and ID.
         assert!(Dictionary::new(&[0x37, 0xa4, 0x30, 0xec, 7, 0, 0, 0]).is_err());
+    }
+
+    /// Streaming memory: the decoder holds at most one block of input beyond
+    /// the push, and the window (bounded by the limit) plus three blocks of
+    /// history, however long the stream.
+    #[test]
+    fn streaming_memory_is_bounded() {
+        let data: Vec<u8> = (0..4_000_000_u32)
+            .map(|i| (i.wrapping_mul(2_654_435_761) >> 25) as u8)
+            .collect();
+        let packed = compress(&data, Level::FASTEST).unwrap();
+        let window = 1 << 19;
+        for chunk in [1_000, 300_000] {
+            let mut decoder = Decoder::new(data.len());
+            let mut total = 0;
+            for piece in packed.chunks(chunk) {
+                total += decoder.push(piece).unwrap().len();
+                assert!(
+                    decoder.input.len() <= MAX_BLOCK + 3,
+                    "{} input bytes held",
+                    decoder.input.len()
+                );
+                assert!(
+                    decoder.history.len() <= window + 3 * MAX_BLOCK,
+                    "{} history bytes",
+                    decoder.history.len()
+                );
+            }
+            total += decoder.finish().unwrap().len();
+            assert_eq!(total, data.len());
+        }
+        // A window larger than the limit costs no more than the limit.
+        let mut decoder = Decoder::new(300_000);
+        let small = compress(&data[..300_000], Level::FASTEST).unwrap();
+        for piece in small.chunks(10_000) {
+            decoder.push(piece).unwrap();
+            assert!(decoder.history.len() <= 300_000 + 3 * MAX_BLOCK);
+        }
     }
 }

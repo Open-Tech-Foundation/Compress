@@ -43,6 +43,7 @@ pub fn decompress(data: &[u8], limit: usize) -> Result<Vec<u8>> {
 #[derive(Debug)]
 pub struct Decoder {
     inflater: Inflater,
+    life: crate::lifecycle::Lifecycle,
 }
 
 impl Decoder {
@@ -51,7 +52,40 @@ impl Decoder {
     pub fn new(limit: usize) -> Self {
         Self {
             inflater: Inflater::new(limit),
+            life: crate::lifecycle::Lifecycle::default(),
         }
+    }
+
+    /// Supply more compressed bytes and return whatever they decoded to.
+    ///
+    /// An empty `data` returns nothing. After an error, every call returns
+    /// that error again; after [`Self::finish`], more input is an error.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error`] for malformed input, output beyond the
+    /// limit, input after `finish`, or an earlier error.
+    pub fn push(&mut self, data: &[u8]) -> Result<Vec<u8>> {
+        if let Some(answer) = self.life.before_push(data, "deflate") {
+            return answer;
+        }
+        let result = self.push_inner(data);
+        self.life.record(result, false)
+    }
+
+    /// Declare the input over and return the last of the output. Calling it
+    /// again returns nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error`] if the input ended early or was invalid, or
+    /// for an earlier error.
+    pub fn finish(&mut self) -> Result<Vec<u8>> {
+        if let Some(answer) = self.life.before_finish() {
+            return answer;
+        }
+        let result = self.finish_inner();
+        self.life.record(result, true)
     }
 
     /// Supply more compressed bytes and return whatever they decoded to.
@@ -59,10 +93,11 @@ impl Decoder {
     /// # Errors
     ///
     /// Returns [`crate::Error`] for a malformed stream or exceeding the limit.
-    pub fn push(&mut self, data: &[u8]) -> Result<Vec<u8>> {
+    fn push_inner(&mut self, data: &[u8]) -> Result<Vec<u8>> {
         self.inflater.feed(data);
-        self.inflater.decode()?;
-        Ok(self.inflater.take_output())
+        let mut out = Vec::new();
+        self.inflater.decode_into(&mut out)?;
+        Ok(out)
     }
 
     /// Declare the input over and return the last of the output.
@@ -70,12 +105,13 @@ impl Decoder {
     /// # Errors
     ///
     /// Returns [`crate::Error`] if the stream is truncated.
-    pub fn finish(&mut self) -> Result<Vec<u8>> {
+    fn finish_inner(&mut self) -> Result<Vec<u8>> {
         self.inflater.end_of_input();
-        self.inflater.decode()?;
+        let mut out = Vec::new();
+        self.inflater.decode_into(&mut out)?;
         if !self.inflater.is_finished() {
             return Err(crate::Error::malformed("deflate", "stream is truncated"));
         }
-        Ok(self.inflater.take_output())
+        Ok(out)
     }
 }

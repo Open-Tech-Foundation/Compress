@@ -1,0 +1,138 @@
+//! The streaming contract under arbitrary input and arbitrary call
+//! sequences, for every streaming decoder (deflate, zlib, gzip, Brotli,
+//! Zstandard):
+//!
+//! - any chunking, empty chunks included, agrees with one-shot decoding,
+//!   output and error alike;
+//! - output never passes the limit;
+//! - after an error, every call returns that same error;
+//! - after `finish`, input is an error and `finish` returns nothing.
+//!
+//! The first byte picks the format and the next eight seed the schedule of
+//! chunk sizes, so the fuzzer explores boundaries as well as content.
+#![no_main]
+
+use libfuzzer_sys::fuzz_target;
+use otf_compress::{Error, brotli, deflate, gzip, zlib, zstd};
+
+const LIMIT: usize = 1 << 20;
+
+enum Decoder {
+    Deflate(deflate::Decoder),
+    Zlib(zlib::Decoder),
+    Gzip(gzip::Decoder),
+    Brotli(brotli::Decoder),
+    Zstd(zstd::Decoder),
+}
+
+impl Decoder {
+    fn new(which: u8, limit: usize) -> Self {
+        match which % 5 {
+            0 => Self::Deflate(deflate::Decoder::new(limit)),
+            1 => Self::Zlib(zlib::Decoder::new(limit)),
+            2 => Self::Gzip(gzip::Decoder::new(limit)),
+            3 => Self::Brotli(brotli::Decoder::new(limit)),
+            _ => Self::Zstd(zstd::Decoder::new(limit)),
+        }
+    }
+
+    fn push(&mut self, data: &[u8]) -> Result<Vec<u8>, Error> {
+        match self {
+            Self::Deflate(d) => d.push(data),
+            Self::Zlib(d) => d.push(data),
+            Self::Gzip(d) => d.push(data),
+            Self::Brotli(d) => d.push(data),
+            Self::Zstd(d) => d.push(data),
+        }
+    }
+
+    fn finish(&mut self) -> Result<Vec<u8>, Error> {
+        match self {
+            Self::Deflate(d) => d.finish(),
+            Self::Zlib(d) => d.finish(),
+            Self::Gzip(d) => d.finish(),
+            Self::Brotli(d) => d.finish(),
+            Self::Zstd(d) => d.finish(),
+        }
+    }
+}
+
+fn one_shot(which: u8, data: &[u8], limit: usize) -> Result<Vec<u8>, Error> {
+    match which % 5 {
+        0 => deflate::decompress(data, limit),
+        1 => zlib::decompress(data, limit),
+        2 => gzip::decompress(data, limit),
+        3 => brotli::decompress(data, limit),
+        _ => zstd::decompress(data, limit),
+    }
+}
+
+fuzz_target!(|input: &[u8]| {
+    let Some((&which, rest)) = input.split_first() else {
+        return;
+    };
+    let Some((seed, data)) = rest.split_first_chunk::<8>() else {
+        return;
+    };
+    let mut state = u64::from_le_bytes(*seed) | 1;
+    let mut next = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+
+    let expected = one_shot(which, data, LIMIT);
+    let mut decoder = Decoder::new(which, LIMIT);
+    let mut out = Vec::new();
+    let mut result = Ok(());
+    let mut at = 0;
+    while at < data.len() {
+        let size = match next() % 6 {
+            0 => 0,
+            1 => 1,
+            2 => (next() % 16) as usize,
+            _ => (next() % 4096) as usize,
+        }
+        .min(data.len() - at);
+        match decoder.push(&data[at..at + size]) {
+            Ok(o) => out.extend(o),
+            Err(e) => {
+                result = Err(e);
+                break;
+            }
+        }
+        at += size;
+        assert!(out.len() <= LIMIT, "output passed the limit");
+    }
+    if result.is_ok() {
+        result = decoder.finish().map(|o| out.extend(o));
+    }
+    assert!(out.len() <= LIMIT, "output passed the limit");
+
+    match (&expected, &result) {
+        (Ok(whole), Ok(())) => assert_eq!(*whole, out, "streaming and one-shot disagree"),
+        (Err(_), Err(_)) => {}
+        _ => panic!(
+            "one-shot {:?}, streamed {:?}",
+            expected.as_ref().map(Vec::len),
+            result
+        ),
+    }
+
+    // Whatever happened, later calls keep the contract.
+    match result {
+        Err(error) => {
+            assert_eq!(decoder.push(&[]).unwrap_err(), error);
+            assert_eq!(decoder.push(b"more").unwrap_err(), error);
+            assert_eq!(decoder.finish().unwrap_err(), error);
+        }
+        Ok(()) => {
+            assert!(decoder.push(&[]).unwrap().is_empty());
+            assert!(decoder.finish().unwrap().is_empty());
+            assert!(decoder.push(b"more").is_err());
+            // A rejected push after finish leaves the decoder finished.
+            assert!(decoder.finish().unwrap().is_empty());
+        }
+    }
+});

@@ -10,7 +10,10 @@ fuzz_target!(|input: &[u8]| {
         return;
     };
     // Levels above 19 differ only in window size, which costs memory per run.
-    let options = Options { level: Level::new(1 + level % 19).unwrap(), checksum: flags & 1 == 1 };
+    let options = Options {
+        level: Level::new(1 + level % 19).unwrap(),
+        checksum: flags & 1 == 1,
+    };
     let packed = zstd::compress_with(data, &options).unwrap();
     assert_eq!(zstd::decompress(&packed, data.len()).unwrap(), data);
 
