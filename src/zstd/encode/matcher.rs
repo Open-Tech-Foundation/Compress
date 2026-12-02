@@ -311,7 +311,7 @@ mod tests {
     fn sequences_reproduce_the_input() {
         let text = b"one two three, one two three; one two three! four five, four five.".repeat(30);
         let mut noise: Vec<u8> = (0..3000_u32)
-            .map(|i| ((i * 2_654_435_761) >> 24) as u8)
+            .map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8)
             .collect();
         noise.extend_from_slice(&text);
         for data in [text, noise, vec![7; 5000], b"abc".to_vec()] {

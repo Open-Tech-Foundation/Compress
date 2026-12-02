@@ -322,7 +322,7 @@ mod tests {
         // 200 symbols with near-equal counts: varied lengths, FSE weights.
         round_trip(
             &(0..20_000_u32)
-                .map(|i| (((i * 2_654_435_761) >> 24) % 200) as u8)
+                .map(|i| ((i.wrapping_mul(2_654_435_761) >> 24) % 200) as u8)
                 .collect::<Vec<_>>(),
         );
         let skewed: Vec<u8> = (0..30_000_u32)
