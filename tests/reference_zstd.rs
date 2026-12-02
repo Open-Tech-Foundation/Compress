@@ -183,11 +183,10 @@ fn concatenated_frames_decode() {
     assert!(zstd_tool(&args(&["-d", "-c"]), &packed).unwrap() == expected);
 }
 
-#[test]
-fn trained_dictionaries_decode() {
-    let dir = TempDir::new("zstd-dict");
+/// Many small, similar records, what dictionaries are for, each written to
+/// a file in `dir`.
+fn json_samples(dir: &TempDir) -> Vec<(std::path::PathBuf, Vec<u8>)> {
     let mut seed = 0x0D1C_7000;
-    // Many small, similar records: what dictionaries are for.
     let mut samples = Vec::new();
     for i in 0..400 {
         let record = format!(
@@ -200,21 +199,41 @@ fn trained_dictionaries_decode() {
         std::fs::write(&path, &record).unwrap();
         samples.push((path, record.into_bytes()));
     }
+    samples
+}
+
+/// Train a dictionary on `samples` with `zstd --train`; `None` without the
+/// tool.
+fn train(
+    dir: &TempDir,
+    samples: &[(std::path::PathBuf, Vec<u8>)],
+    max: usize,
+) -> Option<std::path::PathBuf> {
     let dict_path = dir.file("dict");
     let Ok(out) = Command::new("zstd")
-        .args(["--train", "-q", "--maxdict=4096", "-o"])
+        .args(["--train", "-q", &format!("--maxdict={max}"), "-o"])
         .arg(&dict_path)
         .args(samples.iter().map(|(p, _)| p))
         .output()
     else {
         missing("zstd");
-        return;
+        return None;
     };
     assert!(
         out.status.success(),
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
+    Some(dict_path)
+}
+
+#[test]
+fn trained_dictionaries_decode() {
+    let dir = TempDir::new("zstd-dict");
+    let samples = json_samples(&dir);
+    let Some(dict_path) = train(&dir, &samples, 4096) else {
+        return;
+    };
     let dict_bytes = std::fs::read(&dict_path).unwrap();
     let dictionary = Dictionary::new(&dict_bytes).unwrap();
     assert_ne!(
@@ -310,5 +329,145 @@ fn zstd_decodes_ours() {
                 data.len()
             );
         }
+    }
+}
+
+/// Decode `packed` with the `zstd` tool and `dictionary` (a path).
+fn zstd_decode_with(dictionary: &std::path::Path, packed: &[u8]) -> Vec<u8> {
+    let path = dictionary.to_str().unwrap().to_string();
+    zstd_tool(&args(&["-d", "-c", "-D", &path]), packed).unwrap()
+}
+
+/// We compress with trained and raw dictionaries, one-shot and streaming
+/// with flushes, and the `zstd` tool decodes every frame. Sizes are set
+/// beside its own with the same dictionary and level, printed for the
+/// benchmark notes, and must be within 15% in total.
+#[test]
+fn zstd_decodes_our_dictionary_compressed_frames() {
+    let dir = TempDir::new("zstd-dict-encode");
+    let samples = json_samples(&dir);
+    let Some(dict_path) = train(&dir, &samples, 4096) else {
+        return;
+    };
+    let dictionary = Dictionary::new(&std::fs::read(&dict_path).unwrap()).unwrap();
+    for level in [1_u8, 3, 9, 19] {
+        let options = zstd::Options {
+            level: zstd::Level::new(level).unwrap(),
+            ..zstd::Options::default()
+        };
+        let (mut ours, mut theirs, mut plain, mut raw) = (0, 0, 0, 0);
+        for (path, record) in samples.iter().step_by(13) {
+            let packed = zstd::compress_with_dictionary(record, &options, &dictionary).unwrap();
+            assert!(
+                zstd_decode_with(&dict_path, &packed) == *record,
+                "level {level}: zstd decoded ours differently"
+            );
+            // The frame names the dictionary, so ours alone refuses it.
+            assert!(zstd::decompress(&packed, record.len()).is_err());
+            ours += packed.len();
+            plain += zstd::compress_with(record, &options).unwrap().len();
+            raw += record.len();
+            let out = Command::new("zstd")
+                .args(["-q", "-c", &format!("-{level}"), "-D"])
+                .arg(&dict_path)
+                .arg(path)
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+            theirs += out.stdout.len();
+        }
+        eprintln!(
+            "level {level}: {raw} bytes; with the dictionary ours {ours}, libzstd {theirs}; \
+             ours without {plain}"
+        );
+        assert!(
+            ours * 2 < plain,
+            "level {level}: the dictionary should more than halve"
+        );
+        assert!(
+            ours * 100 <= theirs * 115,
+            "level {level}: ours {ours} against libzstd's {theirs}"
+        );
+    }
+
+    // Streaming, flushed after every record: one frame of many blocks.
+    let mut encoder = zstd::Encoder::with_dictionary(&zstd::Options::default(), &dictionary);
+    let mut packed = Vec::new();
+    let mut all = Vec::new();
+    for (_, record) in samples.iter().take(60) {
+        packed.extend(encoder.push(record).unwrap());
+        packed.extend(encoder.flush().unwrap());
+        all.extend_from_slice(record);
+    }
+    packed.extend(encoder.finish().unwrap());
+    assert!(zstd_decode_with(&dict_path, &packed) == all);
+    assert!(zstd::decompress_with_dictionary(&packed, &dictionary, all.len()).unwrap() == all);
+
+    // Raw content as a dictionary: the frame names none.
+    let raw: Vec<u8> = samples
+        .iter()
+        .take(50)
+        .flat_map(|(_, r)| r.clone())
+        .collect();
+    let raw_path = dir.file("raw-dict");
+    std::fs::write(&raw_path, &raw).unwrap();
+    let raw_dictionary = Dictionary::new(&raw).unwrap();
+    for (_, record) in samples.iter().skip(100).step_by(29) {
+        let packed =
+            zstd::compress_with_dictionary(record, &zstd::Options::default(), &raw_dictionary)
+                .unwrap();
+        assert!(zstd_decode_with(&raw_path, &packed) == *record);
+    }
+}
+
+/// A large input against a large dictionary: matches into the dictionary
+/// from deep in the input, several blocks, streamed with flushes.
+#[test]
+fn zstd_decodes_large_dictionary_compressed_streams() {
+    let dir = TempDir::new("zstd-dict-large");
+    let mut seed = 0xD1C7_0002;
+    let content = noise(&mut seed, 200_000, 256);
+    let dict_path = dir.file("content");
+    std::fs::write(&dict_path, &content).unwrap();
+    let dictionary = Dictionary::new(&content).unwrap();
+    // The dictionary's content, shuffled in pieces, with new bytes between.
+    let mut data = Vec::new();
+    for i in 0..40 {
+        let at = (i * 7919 * 13) % (content.len() - 5000);
+        data.extend_from_slice(&content[at..at + 5000]);
+        data.extend(noise(&mut seed, 300, 256));
+    }
+    for level in [1_u8, 3, 19] {
+        let options = zstd::Options {
+            level: zstd::Level::new(level).unwrap(),
+            ..zstd::Options::default()
+        };
+        let packed = zstd::compress_with_dictionary(&data, &options, &dictionary).unwrap();
+        let Some(back) = zstd_tool(
+            &args(&["-d", "-c", "-D", dict_path.to_str().unwrap()]),
+            &packed,
+        ) else {
+            return;
+        };
+        assert!(back == data, "level {level}");
+        assert!(
+            packed.len() < data.len() / 5,
+            "level {level}: {}",
+            packed.len()
+        );
+
+        let mut encoder = zstd::Encoder::with_dictionary(&options, &dictionary);
+        let mut streamed = Vec::new();
+        for (i, piece) in data.chunks(33_333).enumerate() {
+            streamed.extend(encoder.push(piece).unwrap());
+            if i % 2 == 0 {
+                streamed.extend(encoder.flush().unwrap());
+            }
+        }
+        streamed.extend(encoder.finish().unwrap());
+        assert!(
+            zstd_decode_with(&dict_path, &streamed) == data,
+            "level {level}, streamed"
+        );
     }
 }

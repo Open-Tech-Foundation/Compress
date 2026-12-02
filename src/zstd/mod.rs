@@ -33,7 +33,7 @@ mod sequences;
 
 use alloc::{format, vec::Vec};
 
-pub use encode::{Encoder, Level, Options, compress, compress_with};
+pub use encode::{Encoder, Level, Options, compress, compress_with, compress_with_dictionary};
 
 use crate::checksum::Xxh64;
 use crate::{Error, Result};
@@ -67,6 +67,17 @@ pub struct Dictionary {
     huffman: Option<HuffmanTable>,
     tables: Tables,
     repeats: [u32; 3],
+    /// A formatted dictionary's tables as an encoder uses them.
+    entropy: Option<Entropy>,
+}
+
+/// A formatted dictionary's entropy tables in the form an encoder codes
+/// with: Huffman weights, and each sequence field's normalized counts and
+/// accuracy log (literal lengths, offsets, match lengths).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Entropy {
+    pub(crate) weights: Vec<u8>,
+    pub(crate) fields: [(Vec<i16>, u8); 3],
 }
 
 impl Dictionary {
@@ -90,6 +101,7 @@ impl Dictionary {
                 huffman: None,
                 tables: Tables::default(),
                 repeats: INITIAL_REPEATS,
+                entropy: None,
             });
         }
         let truncated = || Error::malformed("zstd", "a dictionary is truncated");
@@ -97,11 +109,14 @@ impl Dictionary {
         let mut rest = bytes.get(8..).ok_or_else(truncated)?;
         let (huffman, used) = HuffmanTable::read(rest)?;
         rest = rest.get(used..).ok_or_else(truncated)?;
-        let (offsets, used) = fse::Table::read(rest, 31, 8)?;
+        let (offset_counts, offset_log, used) = fse::read_counts(rest, 31, 8)?;
+        let offsets = fse::Table::build(&offset_counts, offset_log)?;
         rest = rest.get(used..).ok_or_else(truncated)?;
-        let (matches, used) = fse::Table::read(rest, 52, 9)?;
+        let (match_counts, match_log, used) = fse::read_counts(rest, 52, 9)?;
+        let matches = fse::Table::build(&match_counts, match_log)?;
         rest = rest.get(used..).ok_or_else(truncated)?;
-        let (literals, used) = fse::Table::read(rest, 35, 9)?;
+        let (literal_counts, literal_log, used) = fse::read_counts(rest, 35, 9)?;
+        let literals = fse::Table::build(&literal_counts, literal_log)?;
         rest = rest.get(used..).ok_or_else(truncated)?;
         let (repeat_bytes, content) = rest.split_at_checked(12).ok_or_else(truncated)?;
         let mut repeats = [0_u32; 3];
@@ -114,9 +129,18 @@ impl Dictionary {
                 ));
             }
         }
+        let entropy = Entropy {
+            weights: huffman.weights.clone(),
+            fields: [
+                (literal_counts, literal_log),
+                (offset_counts, offset_log),
+                (match_counts, match_log),
+            ],
+        };
         Ok(Self {
             id,
             content: content.to_vec(),
+            entropy: Some(entropy),
             huffman: Some(huffman),
             tables: Tables {
                 literals: Some(literals),

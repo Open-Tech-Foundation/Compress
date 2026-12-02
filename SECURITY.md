@@ -28,7 +28,8 @@ deflate, zlib and gzip encoders hold a fixed amount whatever the input:
 under 1 MiB besides the output each call returns (`memory_is_bounded` in
 `src/deflate/stream.rs`). The streaming LZ4 frame encoder holds one block
 of input (the frame's block size, 4 MiB by default), up to 128 KiB of
-history for linked blocks, and 256 KiB of tables at levels 3–12.
+history for linked blocks, and 256 KiB of tables at levels 3–12. A Zstandard
+encoder given a dictionary holds a copy of its content as history.
 
 ### What every decoder guarantees
 

@@ -78,12 +78,52 @@ fn literals_header(out: &mut Vec<u8>, kind: u8, size: usize, compressed: Option<
     }
 }
 
-/// Append the literals section for `literals`.
-fn literals_section(out: &mut Vec<u8>, literals: &[u8]) {
-    let raw = |out: &mut Vec<u8>| {
-        literals_header(out, 0, literals.len(), None);
-        out.extend_from_slice(literals);
+/// The tables a decoder holds between blocks of a frame, which a block may
+/// reuse instead of describing its own: the last Huffman code, and each
+/// sequence field's last table (literal lengths, offsets, match lengths) as
+/// normalized counts and accuracy log. A dictionary sets them for the first
+/// block.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Entropy {
+    pub(crate) huffman: Option<Code>,
+    pub(crate) fields: [Option<(Vec<i16>, u8)>; 3],
+}
+
+/// Huffman-coded literals with `code`, with its description unless the
+/// block reuses it (treeless); `None` where the streams do not fit.
+fn huffman_literals(literals: &[u8], code: &Code, treeless: bool) -> Option<Vec<u8>> {
+    let four = literals.len() >= 256;
+    let streams = if four {
+        code.four_streams(literals)?
+    } else {
+        code.stream(literals)
     };
+    let description = if treeless {
+        &[][..]
+    } else {
+        code.description()
+    };
+    let compressed = description.len() + streams.len();
+    // One stream has 10-bit sizes.
+    if !four && compressed >= 1024 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(compressed + 5);
+    literals_header(
+        &mut out,
+        if treeless { 3 } else { 2 },
+        literals.len(),
+        Some((compressed, four)),
+    );
+    out.extend_from_slice(description);
+    out.extend_from_slice(&streams);
+    Some(out)
+}
+
+/// Append the literals section for `literals`: raw, RLE, Huffman-coded with
+/// a new code, or with the previous one (treeless), whichever is smallest.
+/// A new code becomes `entropy`'s Huffman code.
+fn literals_section(out: &mut Vec<u8>, literals: &[u8], entropy: &mut Entropy) {
     if let Some((&first, rest)) = literals.split_first() {
         if literals.len() > 2 && rest.iter().all(|&b| b == first) {
             literals_header(out, 1, literals.len(), None);
@@ -91,29 +131,34 @@ fn literals_section(out: &mut Vec<u8>, literals: &[u8]) {
             return;
         }
     }
-    // Huffman only pays once there are enough literals to outweigh the tree.
-    let Some(code) = (literals.len() >= 64)
-        .then(|| Code::new(literals))
-        .flatten()
-    else {
-        return raw(out);
-    };
-    let four = literals.len() >= 256;
-    let streams = if four {
-        code.four_streams(literals)
-    } else {
-        Some(code.stream(literals))
-    };
-    let Some(streams) = streams else {
-        return raw(out);
-    };
-    let compressed = code.description().len() + streams.len();
-    if compressed + 2 >= literals.len() || (!four && compressed >= 1024) {
-        return raw(out);
+    let mut best = Vec::with_capacity(literals.len() + 3);
+    literals_header(&mut best, 0, literals.len(), None);
+    best.extend_from_slice(literals);
+    let mut new_code = None;
+    // A new code only pays once there are enough literals to outweigh its
+    // description.
+    if literals.len() >= 64 {
+        if let Some(code) = Code::new(literals) {
+            if let Some(coded) = huffman_literals(literals, &code, false) {
+                if coded.len() + 2 < best.len() {
+                    best = coded;
+                    new_code = Some(code);
+                }
+            }
+        }
     }
-    literals_header(out, 2, literals.len(), Some((compressed, four)));
-    out.extend_from_slice(code.description());
-    out.extend_from_slice(&streams);
+    if let Some(code) = entropy.huffman.as_ref().filter(|c| c.covers(literals)) {
+        if let Some(coded) = huffman_literals(literals, code, true) {
+            if coded.len() <= best.len() {
+                best = coded;
+                new_code = None;
+            }
+        }
+    }
+    if let Some(code) = new_code {
+        entropy.huffman = Some(code);
+    }
+    out.extend_from_slice(&best);
 }
 
 /// `log2(x)` in 1/256ths of a bit, approximately, for cost estimates.
@@ -153,10 +198,20 @@ struct Choice {
     table: Table,
     /// RLE byte or table description to emit.
     header: Vec<u8>,
+    /// The distribution the decoder holds afterwards; `None` when the
+    /// block repeats the previous one.
+    kept: Option<(Vec<i16>, u8)>,
 }
 
-/// Pick predefined, RLE or a described table for one field's codes.
-fn choose(codes: &[u8], max_symbol: usize, max_log: u8, default: (&[i16], u8)) -> Choice {
+/// Pick predefined, RLE, a described table, or the previous table (repeat)
+/// for one field's codes.
+fn choose(
+    codes: &[u8],
+    max_symbol: usize,
+    max_log: u8,
+    default: (&[i16], u8),
+    previous: Option<&(Vec<i16>, u8)>,
+) -> Choice {
     let mut counts = vec![0_u32; max_symbol + 1];
     for &c in codes {
         if let Some(n) = counts.get_mut(usize::from(c)) {
@@ -166,12 +221,24 @@ fn choose(codes: &[u8], max_symbol: usize, max_log: u8, default: (&[i16], u8)) -
     let distinct: Vec<usize> = (0..counts.len())
         .filter(|&s| counts.get(s).is_some_and(|&c| c > 0))
         .collect();
+    let repeat_cost = previous.and_then(|(norm, log)| cost(&counts, norm, *log));
+    let repeat = |previous: &(Vec<i16>, u8)| Choice {
+        mode: 3,
+        table: Table::new(&previous.0, previous.1),
+        header: Vec::new(),
+        kept: None,
+    };
     if let [only] = distinct[..] {
         if codes.len() > 2 {
+            // Repeating an RLE table of the same symbol costs nothing.
+            if let (Some(previous), Some(0)) = (previous, repeat_cost) {
+                return repeat(previous);
+            }
             return Choice {
                 mode: 1,
                 table: Table::new(&rle_norm(only), 0),
                 header: vec![only as u8],
+                kept: Some((rle_norm(only), 0)),
             };
         }
     }
@@ -184,22 +251,31 @@ fn choose(codes: &[u8], max_symbol: usize, max_log: u8, default: (&[i16], u8)) -
     fse::write_counts(&mut writer, &norm, log);
     let header = writer.finish_forward();
     let custom = cost(used, &norm, log).map(|c| c + header.len() as u64 * 8 * 256);
-    match (predefined_cost, custom) {
-        (Some(p), Some(c)) if p <= c => Choice {
-            mode: 0,
-            table: Table::new(default.0, default.1),
-            header: Vec::new(),
-        },
-        (_, Some(_)) => Choice {
+    let fresh = match (predefined_cost, custom) {
+        (Some(p), Some(c)) if p <= c => None,
+        (_, Some(c)) => Some(c),
+        _ => None,
+    };
+    let fresh_cost = fresh.or(predefined_cost).unwrap_or(u64::MAX);
+    if let (Some(previous), Some(r)) = (previous, repeat_cost) {
+        if r <= fresh_cost {
+            return repeat(previous);
+        }
+    }
+    if fresh.is_some() {
+        Choice {
             mode: 2,
             table: Table::new(&norm, log),
             header,
-        },
-        _ => Choice {
+            kept: Some((norm, log)),
+        }
+    } else {
+        Choice {
             mode: 0,
             table: Table::new(default.0, default.1),
             header: Vec::new(),
-        },
+            kept: Some((default.0.to_vec(), default.1)),
+        }
     }
 }
 
@@ -212,8 +288,9 @@ fn rle_norm(symbol: usize) -> Vec<i16> {
     norm
 }
 
-/// Append the sequences section (§3.1.1.3.2).
-fn sequences_section(out: &mut Vec<u8>, sequences: &[Sequence]) {
+/// Append the sequences section (§3.1.1.3.2), updating `entropy`'s tables
+/// to those the decoder will hold.
+fn sequences_section(out: &mut Vec<u8>, sequences: &[Sequence], entropy: &mut Entropy) {
     let n = sequences.len();
     if n < 128 {
         out.push(n as u8);
@@ -233,9 +310,37 @@ fn sequences_section(out: &mut Vec<u8>, sequences: &[Sequence]) {
         .map(|s| offset_code(s.offset_value))
         .collect();
     let codes = |v: &[(u8, u32, u32)]| v.iter().map(|c| c.0).collect::<Vec<u8>>();
-    let ll_choice = choose(&codes(&ll), 35, 9, predefined::LITERALS_DEFAULT);
-    let of_choice = choose(&codes(&of), 31, 8, predefined::OFFSETS_DEFAULT);
-    let ml_choice = choose(&codes(&ml), 52, 9, predefined::MATCHES_DEFAULT);
+    let [ll_prev, of_prev, ml_prev] = &entropy.fields;
+    let ll_choice = choose(
+        &codes(&ll),
+        35,
+        9,
+        predefined::LITERALS_DEFAULT,
+        ll_prev.as_ref(),
+    );
+    let of_choice = choose(
+        &codes(&of),
+        31,
+        8,
+        predefined::OFFSETS_DEFAULT,
+        of_prev.as_ref(),
+    );
+    let ml_choice = choose(
+        &codes(&ml),
+        52,
+        9,
+        predefined::MATCHES_DEFAULT,
+        ml_prev.as_ref(),
+    );
+    for (slot, choice) in entropy
+        .fields
+        .iter_mut()
+        .zip([&ll_choice, &of_choice, &ml_choice])
+    {
+        if let Some(kept) = &choice.kept {
+            *slot = Some(kept.clone());
+        }
+    }
     out.push(ll_choice.mode << 6 | of_choice.mode << 4 | ml_choice.mode << 2);
     out.extend_from_slice(&ll_choice.header);
     out.extend_from_slice(&of_choice.header);
@@ -275,10 +380,13 @@ fn sequences_section(out: &mut Vec<u8>, sequences: &[Sequence]) {
 
 /// A compressed block's body for `sequences`, with `literals` the bytes they
 /// and the trailing run take from the input.
-pub(crate) fn encode(literals: &[u8], sequences: &[Sequence]) -> Vec<u8> {
+/// `entropy` is the tables the decoder holds before the block, and becomes
+/// those it holds after; if the block is then stored instead, the caller
+/// must restore it.
+pub(crate) fn encode(literals: &[u8], sequences: &[Sequence], entropy: &mut Entropy) -> Vec<u8> {
     let mut out = Vec::new();
-    literals_section(&mut out, literals);
-    sequences_section(&mut out, sequences);
+    literals_section(&mut out, literals, entropy);
+    sequences_section(&mut out, sequences, entropy);
     out
 }
 

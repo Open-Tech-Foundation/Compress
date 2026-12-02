@@ -36,6 +36,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and differential runs over corrupted blocks and frames), the `lz4` tool,
   and `lz4_flex`; fuzzed by `lz4_decode`, `lz4_roundtrip` and
   `streaming_state`.
+- Zstandard: `Encoder::flush` ends a block so the receiver can decode
+  everything pushed so far, and the frame goes on; for HTTP streaming and
+  WebSocket-style messages. Checked flush by flush with libzstd's streaming
+  decoder.
+- Zstandard compression with a dictionary: `zstd::compress_with_dictionary`
+  and `zstd::Encoder::with_dictionary`, with raw content or a formatted
+  dictionary (`zstd --train`), whose ID the frame names and whose repeat
+  offsets and entropy tables the first blocks reuse. libzstd and the `zstd`
+  tool decode ours; sizes are within 2% of libzstd's and often smaller
+  (`docs/BENCHMARKS.md`).
+- The Zstandard encoder reuses the previous block's tables (treeless
+  literals, repeat-mode sequences) when they cost less than new ones.
 - `Xxh32`, the 32-bit xxHash that LZ4's frame format carries.
 - `Xxh3`, XXH3's 64-bit hash (`XXH3_64bits`, seeded or not, one-shot or
   incremental), for cache keys, `ETag`s and sharding. Checked against the

@@ -199,6 +199,29 @@ Decoders decode libzstd's stream at each level. `ruzstd`'s encoder implements on
 | mapsdatazrh (285 KB) | level 19 | **otf-compress** | safe Rust | 170299 | 27 | 273 |
 | mapsdatazrh (285 KB) | level 19 | ruzstd | Rust, some `unsafe` | — | — | 222 |
 
+### Zstandard with a dictionary
+
+Many small records, each compressed as its own frame, with a dictionary
+trained on records like them: total compressed bytes, ours beside
+libzstd's with the same dictionary, level and checksum setting. From
+`zstd_decodes_our_dictionary_compressed_frames` (`tests/reference_zstd.rs`)
+and `libzstd_decodes_our_dictionary_compressed_frames`
+(`conformance/tests/zstd.rs`), which print them.
+
+| Records | Dictionary | Level | **otf-compress** | libzstd |
+|---|---|---|---|---|
+| 31 JSON objects, 2,377 B (with checksums) | 4 KiB, `zstd --train` | 1 | 1,103 | 1,083 |
+| | | 3 | 1,064 | 1,062 |
+| | | 9 | 1,015 | 1,017 |
+| | | 19 | 1,015 | 1,060 |
+| 46 HTTP requests (no checksums) | 8 KiB, libzstd's `ZDICT_trainFromBuffer` | 1 | 1,413 | 1,428 |
+| | | 3 | 1,392 | 1,416 |
+| | | 9 | 1,354 | 1,497 |
+| | | 19 | 1,352 | 1,532 |
+
+Without a dictionary the same 31 JSON objects take 2,780 bytes at level 1,
+more than their 2,377: each frame is too small to compress on its own.
+
 ### Brotli
 
 Decoders decode Google's C Brotli stream at each quality (window 22). Ours wraps Dropbox's Rust port, so those two rows are a check that the wrapper costs nothing.

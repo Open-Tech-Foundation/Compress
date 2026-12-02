@@ -25,6 +25,9 @@ pub(crate) struct Table {
     max_bits: u32,
     /// `(symbol, code length)` per index.
     cells: Vec<(u8, u8)>,
+    /// Every symbol's weight, the derived last one included: what an encoder
+    /// needs to code with this table (a dictionary's, reused).
+    pub(crate) weights: Vec<u8>,
 }
 
 impl Table {
@@ -131,7 +134,11 @@ impl Table {
             }
             *at += span;
         }
-        Ok(Self { max_bits, cells })
+        Ok(Self {
+            max_bits,
+            cells,
+            weights,
+        })
     }
 
     /// Decode exactly `count` symbols from one stream, which must end exactly.

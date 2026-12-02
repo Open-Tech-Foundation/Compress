@@ -135,7 +135,11 @@ impl State {
 
 /// Parse a normalized distribution (§4.1.1): the counts, the accuracy log
 /// and the bytes used.
-fn read_counts(data: &[u8], max_symbol: usize, max_log: u8) -> Result<(Vec<i16>, u8, usize)> {
+pub(crate) fn read_counts(
+    data: &[u8],
+    max_symbol: usize,
+    max_log: u8,
+) -> Result<(Vec<i16>, u8, usize)> {
     let mut reader = ForwardReader::new(data);
     let log = reader.read(4) as u8 + 5;
     if log > max_log {

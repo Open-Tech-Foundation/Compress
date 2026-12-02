@@ -228,6 +228,16 @@ compressing with a dictionary, raw and trained.
 including with dictionaries trained by `zstd --train`; sizes with a dictionary
 are recorded against libzstd's.
 **Unlocks:** HTTP Compression Dictionary Transport (`dcz`, RFC 9842) in C11.
+✅ Done. `Encoder::flush`, checked flush by flush with libzstd's streaming
+decoder at levels 1–19 and with a dictionary. `compress_with_dictionary`
+and `Encoder::with_dictionary` take raw content or formatted dictionaries:
+the content is history, the ID goes in the header, and the dictionary's
+repeat offsets and Huffman and FSE tables carry into the first block (and
+any block may now reuse the previous one's tables). The `zstd` tool and
+libzstd decode ours, with dictionaries from `zstd --train`, libzstd's
+trainer, and raw content up to 200 KB. Sizes with a dictionary, in
+`docs/BENCHMARKS.md`: within 2% of libzstd's at levels 1–3, smaller at 9
+and 19. Training dictionaries ourselves is not part of this phase.
 
 ### C10 — xz / LZMA2 decode, then bzip2
 The xz container (the xz file format 1.2.1), LZMA and LZMA2, with

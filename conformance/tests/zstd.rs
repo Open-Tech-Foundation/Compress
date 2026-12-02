@@ -232,3 +232,134 @@ fn libzstd_decodes_ours() {
         );
     }
 }
+
+/// libzstd's streaming decoder, fed our stream as it comes: what it has
+/// output so far.
+struct Follower {
+    dctx: ::zstd::zstd_safe::DCtx<'static>,
+    out: Vec<u8>,
+}
+
+impl Follower {
+    fn new(dictionary: Option<&[u8]>, capacity: usize) -> Self {
+        let mut dctx = ::zstd::zstd_safe::DCtx::create();
+        if let Some(d) = dictionary {
+            dctx.load_dictionary(d).unwrap();
+        }
+        Self {
+            dctx,
+            out: Vec::with_capacity(capacity + 1),
+        }
+    }
+
+    /// Feed `bytes`, decoding all it can.
+    fn feed(&mut self, bytes: &[u8]) {
+        let mut input = ::zstd::zstd_safe::InBuffer::around(bytes);
+        loop {
+            let before = (input.pos(), self.out.len());
+            let pos = self.out.len();
+            let mut output = ::zstd::zstd_safe::OutBuffer::around_pos(&mut self.out, pos);
+            self.dctx
+                .decompress_stream(&mut output, &mut input)
+                .unwrap();
+            if (input.pos(), self.out.len()) == before {
+                break;
+            }
+        }
+        assert_eq!(input.pos(), bytes.len());
+    }
+}
+
+/// After every flush, libzstd has decoded everything pushed so far: a
+/// flush ends a block, and the frame goes on. At every level, in pieces
+/// small and large, and the whole stream decodes at the end.
+#[test]
+fn libzstd_decodes_each_flush_as_it_arrives() {
+    use otf_compress::zstd::{Encoder, Level, Options};
+
+    for (name, data) in corpus() {
+        for level in [1, 3, 9, 19] {
+            for piece in [1_000, 70_000, 200_000] {
+                let mut encoder = Encoder::new(&Options {
+                    level: Level::new(level).unwrap(),
+                    checksum: true,
+                });
+                let mut follower = Follower::new(None, data.len());
+                let mut pushed = 0;
+                for chunk in data.chunks(piece) {
+                    follower.feed(&encoder.push(chunk).unwrap());
+                    follower.feed(&encoder.flush().unwrap());
+                    pushed += chunk.len();
+                    assert_eq!(
+                        follower.out.len(),
+                        pushed,
+                        "{name}, level {level}, pieces of {piece}"
+                    );
+                }
+                // Once the header is out, a flush with nothing pending
+                // writes nothing.
+                if !data.is_empty() {
+                    assert!(encoder.flush().unwrap().is_empty());
+                }
+                follower.feed(&encoder.finish().unwrap());
+                assert!(follower.out == data, "{name}, level {level}");
+            }
+        }
+    }
+}
+
+/// With a dictionary libzstd trained, one-shot and flushed record by
+/// record, libzstd decodes ours; and our sizes are close to its own.
+#[test]
+fn libzstd_decodes_our_dictionary_compressed_frames() {
+    use otf_compress::zstd::{Encoder, Level, Options};
+
+    let mut rng = Rng::new(0xD1C8);
+    let samples: Vec<Vec<u8>> = (0..500)
+        .map(|i| {
+            format!(
+                "GET /api/v2/items/{i}?sort=desc&page={} HTTP/1.1\r\nHost: example.org\r\nAccept: application/json\r\nX-Request: {}\r\n\r\n",
+                rng.next() % 40,
+                rng.next() % 100_000
+            )
+            .into_bytes()
+        })
+        .collect();
+    let trained = ::zstd::dict::from_samples(&samples, 8192).unwrap();
+    let dictionary = Dictionary::new(&trained).unwrap();
+    let mut decompressor = ::zstd::bulk::Decompressor::with_dictionary(&trained).unwrap();
+    for level in [1, 3, 9, 19] {
+        // No checksum, as libzstd's bulk compressor writes none.
+        let options = Options {
+            level: Level::new(level).unwrap(),
+            checksum: false,
+        };
+        let mut cctx =
+            ::zstd::bulk::Compressor::with_dictionary(i32::from(level), &trained).unwrap();
+        let (mut ours, mut theirs) = (0, 0);
+        for sample in samples.iter().step_by(11) {
+            let packed = zstd::compress_with_dictionary(sample, &options, &dictionary).unwrap();
+            let back = decompressor.decompress(&packed, sample.len()).unwrap();
+            assert!(back == *sample, "level {level}");
+            ours += packed.len();
+            theirs += cctx.compress(sample).unwrap().len();
+        }
+        println!("level {level}: with a trained dictionary ours {ours}, libzstd {theirs}");
+        assert!(
+            ours * 100 <= theirs * 115,
+            "level {level}: {ours} against {theirs}"
+        );
+
+        let mut encoder = Encoder::with_dictionary(&options, &dictionary);
+        let mut follower = Follower::new(Some(&trained), 100_000);
+        let mut pushed = Vec::new();
+        for sample in &samples[..80] {
+            follower.feed(&encoder.push(sample).unwrap());
+            follower.feed(&encoder.flush().unwrap());
+            pushed.extend_from_slice(sample);
+            assert!(follower.out == pushed, "level {level}, streamed");
+        }
+        follower.feed(&encoder.finish().unwrap());
+        assert!(follower.out == pushed);
+    }
+}

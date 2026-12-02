@@ -136,7 +136,7 @@ encoding are separate features because the encoder is much larger to build.
 | **PackBits** | TIFF and Apple | About 1% smaller than libtiff's over the test corpus |
 | **RunLength** (PDF `RunLengthDecode`) | Stops at end-of-data | Byte-identical to Ghostscript |
 | **Brotli** (RFC 7932) | Streaming; the non-standard large-window extension is refused | Qualities 0–11, windows 10–24 bits, streaming with `flush` |
-| **Zstandard** (RFC 8878) | Every block and literals type, multiple and skippable frames, checksums, raw and formatted dictionaries | Levels 1–22, one-shot or streaming, optional checksum |
+| **Zstandard** (RFC 8878) | Every block and literals type, multiple and skippable frames, checksums, raw and formatted dictionaries | Levels 1–22, one-shot or streaming with `flush`, optional checksum; raw and trained dictionaries |
 | **Snappy** | Raw; framed (`.sz`, CRC-32C checked, streaming); snappy-java's framing (Kafka) | Raw, byte-identical to libsnappy; framed, one-shot or streaming with `flush` |
 | **LZ4** | Blocks; frames (`.lz4`): every block size, linked or independent, XXH32 checked, streaming; concatenated, skippable and legacy frames | Levels 1–12, level 1 byte-identical to liblz4; frames one-shot or streaming with `flush` |
 
@@ -184,7 +184,7 @@ The kinds are `Malformed`, `Truncated`, `LimitExceeded`, `CheckMismatch`
 | PackBits | libtiff, both ways |
 | RunLength | Ghostscript, byte for byte |
 | Brotli | Google's test vectors; the `brotli` tool both ways at every quality and window |
-| Zstandard | libzstd and the `zstd` tool, both ways, at every level; long mode and trained dictionaries; the zstd repository's golden files; RFC 8878 Appendix A |
+| Zstandard | libzstd and the `zstd` tool, both ways, at every level; long mode and trained dictionaries, both ways; each flush, as libzstd's streaming decoder receives it; the zstd repository's golden files; RFC 8878 Appendix A |
 | Snappy | libsnappy (C++), both ways, byte for byte, and on corrupted streams; `snap`, raw and framed, both ways |
 | LZ4 | liblz4, blocks and frames, both ways, level 1 byte for byte, and on corrupted blocks and frames; the `lz4` tool, both ways, every level and block size; `lz4_flex`, both ways |
 | Checksums | XXH32, XXH64 and XXH3 against libxxhash, CRC-32 against zlib, at every length to 2,100 bytes and beyond, seeded and streamed; CRC-32C against its definition and RFC 3720 |

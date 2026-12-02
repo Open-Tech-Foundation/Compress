@@ -12,7 +12,7 @@ use crate::huffman_lengths::lengths;
 const MAX_BITS: u32 = 11;
 
 /// A Huffman code for one block's literals.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct Code {
     /// `(code, length)` per symbol.
     codes: Vec<(u32, u8)>,
@@ -47,9 +47,55 @@ impl Code {
                 }
             })
             .collect();
+        let description = describe(weights.get(..last)?)?;
+        let codes = Self::codes(&weights, max_bits);
+        Some(Self { codes, description })
+    }
 
-        // Codes in the decoder's order: by weight, then by symbol.
-        let mut start = [0_u32; MAX_BITS as usize + 2];
+    /// The code a decoder builds from `weights` (every symbol's, the last
+    /// included), as for a table a block reuses: it has no description.
+    /// `None` if the weights do not form a complete code.
+    pub(crate) fn from_weights(weights: &[u8]) -> Option<Self> {
+        let total: u32 = weights
+            .iter()
+            .filter(|&&w| w > 0)
+            .map(|&w| 1_u32.checked_shl(u32::from(w) - 1).unwrap_or(0))
+            .sum();
+        if !total.is_power_of_two() || total < 2 {
+            return None;
+        }
+        let max_bits = total.trailing_zeros();
+        // Every symbol needs a code of at least one bit.
+        if max_bits > 12 || weights.iter().any(|&w| u32::from(w) > max_bits) {
+            return None;
+        }
+        Some(Self {
+            codes: Self::codes(weights, max_bits),
+            description: Vec::new(),
+        })
+    }
+
+    /// Whether every byte of `literals` has a code.
+    pub(crate) fn covers(&self, literals: &[u8]) -> bool {
+        let mut seen = [false; 256];
+        for &b in literals {
+            if let Some(s) = seen.get_mut(usize::from(b)) {
+                *s = true;
+            }
+        }
+        seen.iter().enumerate().all(|(symbol, &used)| {
+            !used
+                || self
+                    .codes
+                    .get(symbol)
+                    .is_some_and(|&(_, length)| length > 0)
+        })
+    }
+
+    /// Codes in the decoder's order: by weight, then by symbol.
+    fn codes(weights: &[u8], max_bits: u32) -> Vec<(u32, u8)> {
+        // Up to 12 bits: a dictionary's table may use libzstd's limit.
+        let mut start = [0_u32; 14];
         let mut position = 0;
         for weight in 1..=max_bits as usize {
             if let Some(slot) = start.get_mut(weight) {
@@ -66,7 +112,7 @@ impl Code {
             if weight == 0 {
                 continue;
             }
-            let length = lens.get(symbol).copied().unwrap_or(0);
+            let length = (max_bits + 1 - u32::from(weight)) as u8;
             if let (Some(at), Some(code)) =
                 (start.get_mut(usize::from(weight)), codes.get_mut(symbol))
             {
@@ -74,8 +120,7 @@ impl Code {
                 *at += 1 << (weight - 1);
             }
         }
-        let description = describe(weights.get(..last)?)?;
-        Some(Self { codes, description })
+        codes
     }
 
     pub(crate) fn description(&self) -> &[u8] {
