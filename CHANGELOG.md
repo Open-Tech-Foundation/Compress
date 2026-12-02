@@ -46,6 +46,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Zstandard decoding is 20–28% faster: every read of an entropy-coded
+  stream now loads eight bytes in one step when they are all present, rather
+  than through a variable-length copy. libzstd's lead in decoding falls from
+  4–8× to 3.3–6× (`docs/BENCHMARKS.md`).
 - gzip: many members in one input took quadratic time, as each member's end
   copied all remaining input; 400 KB of empty members did not finish in five
   minutes. Now linear (about 70 ms).

@@ -8,7 +8,13 @@
 use crate::{Error, Result};
 
 /// Up to eight bytes of `data` from `at`, little-endian, zero past the end.
+#[inline]
 fn load(data: &[u8], at: usize) -> u64 {
+    // Every read of every entropy-coded stream comes through here, so the
+    // common case — eight bytes present — is one bounds check and one load.
+    if let Some(Ok(bytes)) = data.get(at..at + 8).map(<[u8; 8]>::try_from) {
+        return u64::from_le_bytes(bytes);
+    }
     let mut bytes = [0_u8; 8];
     let available = data.get(at..).unwrap_or(&[]);
     let n = available.len().min(8);
@@ -49,6 +55,7 @@ impl<'a> BackwardReader<'a> {
     }
 
     /// The next `n` bits (at most 56) without consuming them.
+    #[inline]
     pub(crate) fn peek(&self, n: u32) -> u64 {
         if n == 0 {
             return 0;
@@ -67,11 +74,13 @@ impl<'a> BackwardReader<'a> {
     }
 
     /// Consume `n` bits.
+    #[inline]
     pub(crate) const fn skip(&mut self, n: u32) {
         self.remaining -= n as i64;
     }
 
     /// Read `n` bits (at most 56).
+    #[inline]
     pub(crate) fn read(&mut self, n: u32) -> u64 {
         let value = self.peek(n);
         self.skip(n);
@@ -132,7 +141,11 @@ impl<'a> ForwardReader<'a> {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, reason = "tests operate on known-good values")]
+#[allow(
+    clippy::unwrap_used,
+    clippy::indexing_slicing,
+    reason = "tests operate on known-good values"
+)]
 mod tests {
     use super::*;
 
@@ -173,5 +186,46 @@ mod tests {
         assert_eq!(reader.bytes_used().unwrap(), 2);
         reader.skip(7);
         assert!(reader.bytes_used().is_err());
+    }
+
+    /// The windowed reader against a bit-by-bit model, over every width and
+    /// many read patterns, including reads past the start.
+    #[test]
+    fn windowed_reads_match_a_bit_model() {
+        let mut seed = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for len in 1..40 {
+            let mut data: alloc::vec::Vec<u8> = (0..len).map(|_| next() as u8).collect();
+            if let Some(last) = data.last_mut() {
+                *last |= 1 << (next() % 8);
+                *last &= !(0xFF_u8.checked_shl(1 + (*last).ilog2()).unwrap_or(0));
+            }
+            let total = len as i64 * 8 - i64::from(data[len - 1].leading_zeros()) - 1;
+            let bit = |i: i64| {
+                if i < 0 {
+                    0
+                } else {
+                    u64::from(data[(i / 8) as usize] >> (i % 8) & 1)
+                }
+            };
+            let mut reader = BackwardReader::new(&data).unwrap();
+            let mut remaining = total;
+            while remaining > -20 {
+                let n = (next() % 57) as u32;
+                let expected =
+                    (0..i64::from(n)).fold(0_u64, |v, k| v << 1 | bit(remaining - 1 - k));
+                assert_eq!(
+                    reader.read(n),
+                    expected,
+                    "len {len}, {n} bits at {remaining}"
+                );
+                remaining -= i64::from(n);
+            }
+        }
     }
 }

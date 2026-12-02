@@ -83,11 +83,11 @@ compressing and decompressing. The full table is in
 
 | Format | Setting | **Compress** | Reference |
 | --- | --- | --- | --- |
-| Zstandard | level 3 | 145,814 B · 58 / 213 MB/s | libzstd: 141,024 B · 195 / 1,003 MB/s |
-| Zstandard | level 19 | 129,721 B · 7 / 255 MB/s | libzstd: 121,336 B · 4 / 986 MB/s |
-| zlib | level 6 | 179,921 B · 14 / 212 MB/s | zlib: 144,904 B · 25 / 294 MB/s |
-| LZW (TIFF) | — | 218,261 B · 99 / 112 MB/s | `weezl`: 218,379 B · 56 / 170 MB/s |
-| Brotli | quality 5 | 133,997 B · 29 / 465 MB/s | Dropbox `brotli`: identical, as it is the same codec |
+| Zstandard | level 3 | 145,814 B · 62 / 280 MB/s | libzstd: 141,024 B · 193 / 1,071 MB/s |
+| Zstandard | level 19 | 129,721 B · 7 / 319 MB/s | libzstd: 121,336 B · 5 / 1,064 MB/s |
+| zlib | level 6 | 179,921 B · 14 / 221 MB/s | zlib: 144,904 B · 26 / 304 MB/s |
+| LZW (TIFF) | — | 218,261 B · 107 / 121 MB/s | `weezl`: 218,379 B · 65 / 181 MB/s |
+| Brotli | quality 5 | 133,997 B · 32 / 489 MB/s | Dropbox `brotli`: identical, as it is the same codec |
 
 Zstandard's sizes are close to libzstd's, but libzstd is still several times
 faster. The deflate encoder writes only fixed Huffman blocks, so its output
