@@ -49,6 +49,9 @@
 //! bomb is an error rather than unbounded memory. `unsafe_code = "forbid"`
 //! means the classic decompressor failure — an out-of-bounds write through a
 //! back-reference — is unrepresentable rather than merely avoided.
+//!
+//! What is and is not bounded (input size, CPU, each decoder's memory between
+//! calls) is set out in the repository's `SECURITY.md`.
 
 #![no_std]
 

@@ -33,7 +33,9 @@ assert_eq!(gzip::decompress(&gz, 1 << 20)?, data);
 ```
 
 The crate never does I/O. Streaming decoders take bytes as they arrive and
-hand back what they decoded, holding only the format's window:
+hand back what they decoded. Between calls each holds its format's window and
+a small, fixed amount besides, however far one push expands; the
+[security model](SECURITY.md) gives the figures per format:
 
 ```rust
 let mut decoder = zstd::Decoder::new(64 << 20); // at most 64 MiB out
@@ -52,7 +54,7 @@ sink.write_all(&decoder.finish()?)?;
 | Need | How Compress meets it |
 | --- | --- |
 | 🧰 **One API for every format** | `decompress(data, limit)`, a streaming `Decoder`, and `compress`, the same in every module. One crate instead of one per format. |
-| 🔒 **Safe on hostile input** | `#![forbid(unsafe_code)]`; every decoder takes an output limit; malformed or truncated input is an error, never a panic. Every decoder is fuzzed. |
+| 🔒 **Safe on hostile input** | `#![forbid(unsafe_code)]`; every decoder takes an output limit; malformed or truncated input is an error, never a panic; work is linear in input plus output. Every decoder is fuzzed. What is and is not bounded is in [SECURITY.md](SECURITY.md). |
 | 🦀 **Pure Rust, `no_std`** | Builds without `std`, so it runs in embedded, wasm and kernels. No C toolchain, no system libraries. |
 | 📦 **No dependencies by default** | Everything is written here, except Brotli, which uses Dropbox's pure-Rust crates behind an opt-in feature ([P1](docs/PLAN.md#3-principles)). |
 | 🧪 **Checked against references** | Each format is cross-checked, in both directions, against zlib, GNU gzip, libtiff, Ghostscript, Google's brotli and libzstd. |
@@ -175,6 +177,7 @@ projects today. Each switches over as the formats it needs are released:
 
 | Doc | Purpose |
 | --- | --- |
+| [SECURITY.md](SECURITY.md) | The security model: what is bounded, what is left to the caller, how to report a vulnerability |
 | [PLAN.md](docs/PLAN.md) | Scope, principles (including the dependency rule) and phases |
 | [BENCHMARKS.md](docs/BENCHMARKS.md) | Size and speed against each reference |
 | [CHANGELOG.md](CHANGELOG.md) | What changed, per release |

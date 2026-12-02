@@ -9,12 +9,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- README: streaming decoders hold their window *and* a small fixed amount
+  besides, not only the window as it said; the figures are in `SECURITY.md`.
 - The crates.io description and keywords name every format: the old ones
   listed only deflate, zlib and LZW, and said "No dependencies", which no
   longer holds with the `brotli` feature.
 
 ### Added
 
+- `SECURITY.md`: how to report a vulnerability, and the security model: what
+  each decoder guarantees and holds between calls, what is left to the caller
+  (input size, time, the limit), integrity per format, and what testing does
+  and does not establish.
 - One contract for every streaming decoder (deflate, zlib, gzip, Brotli,
   Zstandard): `push(&[])` returns nothing; after an error every call returns
   that error; after `finish`, more input is an error and `finish` again returns
