@@ -115,7 +115,9 @@ fuzz_target!(|input: &[u8]| {
         // The same input fails the same way, whatever its chunking; only
         // whether the limit or a later fault is met first may differ.
         (Err(a), Err(b)) => assert!(
-            a.kind() == b.kind() || a.kind() == ErrorKind::LimitExceeded || b.kind() == ErrorKind::LimitExceeded,
+            a.kind() == b.kind()
+                || a.kind() == ErrorKind::LimitExceeded
+                || b.kind() == ErrorKind::LimitExceeded,
             "one-shot {a}, streamed {b}"
         ),
         _ => panic!(

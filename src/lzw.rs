@@ -11,6 +11,11 @@
 //!   `2^width` entries; TIFF widens one code *early*, a documented quirk of
 //!   the original implementation that every conforming decoder must match.
 //!
+//! PDF (ISO 32000-1 §7.4.4) packs MSB-first like TIFF and names the second
+//! difference: its `EarlyChange` parameter is 1 (TIFF's early widening, the
+//! default) or 0 (GIF's). [`LzwDecoder::with_early_change`] and
+//! [`LzwEncoder::with_early_change`] select it independently of the order.
+//!
 //! Everything else — the table, the deferred-clear behaviour, the special
 //! first code — is identical. Two copies would be two chances to get the
 //! table logic wrong, with nothing testing that they agree, so this is one
@@ -39,12 +44,14 @@ pub enum BitOrder {
     /// Most-significant bit first, as TIFF packs codes.
     ///
     /// TIFF also widens the code one entry early; the two go together in
-    /// practice, so [`BitOrder`] selects both.
+    /// TIFF and PDF's default, so [`BitOrder`] selects both unless
+    /// `with_early_change` says otherwise.
     MsbFirst,
 }
 
 impl BitOrder {
-    /// Whether this dialect increases the code width one code early.
+    /// Whether this order's usual dialect increases the code width one code
+    /// early: TIFF and PDF's default `EarlyChange` 1 do, GIF does not.
     const fn early_change(self) -> bool {
         matches!(self, Self::MsbFirst)
     }
@@ -57,9 +64,9 @@ const MAX_WIDTH: u32 = 12;
 ///
 /// TIFF widens one entry early — a documented quirk of the original
 /// implementation that every conforming decoder must reproduce.
-const fn widen_at(width: u32, order: BitOrder) -> u16 {
+const fn widen_at(width: u32, early_change: bool) -> u16 {
     let full = 1_u16 << width;
-    if order.early_change() {
+    if early_change {
         full.saturating_sub(1)
     } else {
         full
@@ -189,6 +196,7 @@ impl CodeWriter {
 pub struct LzwDecoder {
     order: BitOrder,
     minimum_width: u32,
+    early_change: bool,
 }
 
 impl LzwDecoder {
@@ -211,6 +219,7 @@ impl LzwDecoder {
         Ok(Self {
             order,
             minimum_width,
+            early_change: order.early_change(),
         })
     }
 
@@ -229,7 +238,20 @@ impl LzwDecoder {
         Self {
             order: BitOrder::MsbFirst,
             minimum_width: 8,
+            early_change: true,
         }
+    }
+
+    /// Set whether the code width grows one entry early: PDF's `EarlyChange`
+    /// parameter (ISO 32000-1 §7.4.4), `true` for 1 and `false` for 0.
+    ///
+    /// The default follows the bit order: early for MSB-first (TIFF, and
+    /// PDF's default), not for LSB-first (GIF). A PDF stream with
+    /// `/EarlyChange 0` decodes with `LzwDecoder::tiff().with_early_change(false)`.
+    #[must_use]
+    pub const fn with_early_change(mut self, early_change: bool) -> Self {
+        self.early_change = early_change;
+        self
     }
 
     /// Decompress `data`, refusing to produce more than `limit` bytes.
@@ -324,7 +346,7 @@ impl LzwDecoder {
                     *s = first;
                 }
                 next += 1;
-                if next >= widen_at(width, self.order) && width < MAX_WIDTH {
+                if next >= widen_at(width, self.early_change) && width < MAX_WIDTH {
                     width += 1;
                 }
             }
@@ -375,6 +397,7 @@ fn expand(
 pub struct LzwEncoder {
     order: BitOrder,
     minimum_width: u32,
+    early_change: bool,
 }
 
 impl LzwEncoder {
@@ -393,6 +416,7 @@ impl LzwEncoder {
         Ok(Self {
             order,
             minimum_width,
+            early_change: order.early_change(),
         })
     }
 
@@ -411,7 +435,18 @@ impl LzwEncoder {
         Self {
             order: BitOrder::MsbFirst,
             minimum_width: 8,
+            early_change: true,
         }
+    }
+
+    /// Set whether the code width grows one entry early, as
+    /// [`LzwDecoder::with_early_change`]; the decoder must use the same
+    /// setting. Without early change the encoder fills all 4096 entries
+    /// before it clears, as GIF's does.
+    #[must_use]
+    pub const fn with_early_change(mut self, early_change: bool) -> Self {
+        self.early_change = early_change;
+        self
     }
 
     /// Compress `data`.
@@ -463,7 +498,7 @@ impl LzwEncoder {
                 // sides makes an encoder and decoder agree with each other and
                 // disagree with the rest of the world — which passes every
                 // round-trip test and fails on the first real image.
-                if next > widen_at(width, self.order) && width < MAX_WIDTH {
+                if next > widen_at(width, self.early_change) && width < MAX_WIDTH {
                     width += 1;
                 }
                 // TIFF 6.0 §13: "As soon as we use entry 4094, we write out a
@@ -475,7 +510,7 @@ impl LzwEncoder {
                 // the pending byte goes out as a 9-bit code after it — the
                 // spec's second option, and what libtiff does. GIF has no
                 // early change and lets the encoder fill all 4096 entries.
-                if self.order.early_change() && usize::from(next) == EARLY_CHANGE_LIMIT {
+                if self.early_change && usize::from(next) == EARLY_CHANGE_LIMIT {
                     writer.push(clear, width);
                     table.clear();
                     width = self.minimum_width + 1;
@@ -500,7 +535,7 @@ impl LzwEncoder {
             // the end code. Widen as the decoder will, with its "at least",
             // as libtiff's `LZWPostEncode` does. The first code after a clear
             // needs no special case: there `next` is far below the boundary.
-            if next >= widen_at(width, self.order) && width < MAX_WIDTH {
+            if next >= widen_at(width, self.early_change) && width < MAX_WIDTH {
                 width += 1;
             }
         }
@@ -889,7 +924,7 @@ mod tests {
                         next += 1;
                     }
                     first = false;
-                    if next >= widen_at(width, BitOrder::MsbFirst) && width < MAX_WIDTH {
+                    if next >= widen_at(width, true) && width < MAX_WIDTH {
                         width += 1;
                     }
                 }
@@ -903,5 +938,86 @@ mod tests {
             "clears at {clears_at:?}"
         );
         round_trip(BitOrder::MsbFirst, 8, &data);
+    }
+
+    /// PDF's `EarlyChange` 0: MSB-first codes that widen as late as GIF's.
+    /// Every order and setting round-trips, including tables that fill.
+    #[test]
+    fn early_change_is_independent_of_bit_order() {
+        let data: Vec<u8> = (0..20_000_u32)
+            .map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8)
+            .collect();
+        for order in [BitOrder::LsbFirst, BitOrder::MsbFirst] {
+            for early in [false, true] {
+                for input in [&data[..], b"abababababab", &[]] {
+                    let encoded = LzwEncoder::new(order, 8)
+                        .unwrap()
+                        .with_early_change(early)
+                        .encode(input);
+                    let decoded = LzwDecoder::new(order, 8)
+                        .unwrap()
+                        .with_early_change(early)
+                        .decode(&encoded, input.len())
+                        .unwrap();
+                    assert_eq!(decoded, input, "{order:?}, early change {early}");
+                }
+            }
+        }
+    }
+
+    /// The setting changes the stream once the table reaches 511 entries,
+    /// and a decoder with the other setting cannot read it.
+    #[test]
+    fn early_change_settings_disagree_past_the_first_widening() {
+        let data: Vec<u8> = (0..2_000_u32)
+            .map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8)
+            .collect();
+        let late = LzwEncoder::tiff().with_early_change(false).encode(&data);
+        let early = LzwEncoder::tiff().encode(&data);
+        assert_ne!(late, early);
+        let misread = LzwDecoder::tiff().decode(&late, data.len());
+        assert!(misread.map_or(true, |out| out != data));
+        let right = LzwDecoder::tiff()
+            .with_early_change(false)
+            .decode(&late, data.len())
+            .unwrap();
+        assert_eq!(right, data);
+    }
+
+    /// Without early change, nothing clears at entry 4094: the table fills.
+    #[test]
+    fn late_change_fills_the_table() {
+        let data: Vec<u8> = (0..20_000_u32)
+            .map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8)
+            .collect();
+        let encoded = LzwEncoder::tiff().with_early_change(false).encode(&data);
+        let mut reader = CodeReader::new(&encoded, BitOrder::MsbFirst);
+        let (mut width, mut next, mut first) = (9_u32, 258_u16, true);
+        let mut clears_at = Vec::new();
+        while let Some(code) = reader.next(width) {
+            match code {
+                256 => {
+                    if !first || next != 258 {
+                        clears_at.push(next);
+                    }
+                    (width, next, first) = (9, 258, true);
+                }
+                257 => break,
+                _ => {
+                    if !first && usize::from(next) < MAX_CODES {
+                        next += 1;
+                    }
+                    first = false;
+                    if next >= widen_at(width, false) && width < MAX_WIDTH {
+                        width += 1;
+                    }
+                }
+            }
+        }
+        assert!(!clears_at.is_empty(), "the input never filled the table");
+        assert!(
+            clears_at.iter().all(|&n| usize::from(n) == MAX_CODES),
+            "clears at {clears_at:?}"
+        );
     }
 }

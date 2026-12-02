@@ -126,7 +126,7 @@ encoding are separate features because the encoder is much larger to build.
 | --- | --- | --- |
 | **Deflate, zlib** (RFC 1951, 1950) | Streaming, Adler-32 checked | Levels 0–9; each block dynamic, fixed or stored, whichever is smallest |
 | **gzip** (RFC 1952) | Multi-member; every header field parsed and verified, header CRC included | Any header: name, comment, extra, mtime, header CRC |
-| **LZW** | GIF (LSB-first), TIFF and PDF (MSB-first, early change) | Both dialects; TIFF output byte-identical to libtiff |
+| **LZW** | GIF (LSB-first), TIFF and PDF (MSB-first; PDF's `EarlyChange` 1 or 0) | Both dialects; TIFF output byte-identical to libtiff |
 | **PackBits** | TIFF and Apple | About 1% smaller than libtiff's over the test corpus |
 | **RunLength** (PDF `RunLengthDecode`) | Stops at end-of-data | Byte-identical to Ghostscript |
 | **Brotli** (RFC 7932) | Streaming; the non-standard large-window extension is refused | Qualities 0–11, windows 10–24 bits, streaming with `flush` |

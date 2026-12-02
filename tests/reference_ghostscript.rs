@@ -1,5 +1,5 @@
 //! PDF's LZW dialect against Ghostscript's `LZWEncode` and `LZWDecode`
-//! filters (ISO 32000-1 §7.4.4, `EarlyChange` 1, the default).
+//! filters (ISO 32000-1 §7.4.4), with `EarlyChange` 1 (the default) and 0.
 //!
 //! Both directions decode, and below the point where the table can fill the
 //! encodings are byte-identical. There they differ by design: Ghostscript
@@ -46,34 +46,44 @@ fn inputs() -> Vec<Vec<u8>> {
 #[cfg(feature = "lzw")]
 #[test]
 fn pdf_lzw_against_ghostscript() {
+    lzw_against_ghostscript(true);
+}
+
+#[cfg(feature = "lzw")]
+#[test]
+fn pdf_lzw_early_change_0_against_ghostscript() {
+    lzw_against_ghostscript(false);
+}
+
+/// Both directions with `EarlyChange` 1 (`early`) or 0.
+#[cfg(feature = "lzw")]
+fn lzw_against_ghostscript(early: bool) {
     use otf_compress::{LzwDecoder, LzwEncoder};
 
-    let dir = TempDir::new("gs-lzw");
+    let dir = TempDir::new(if early { "gs-lzw" } else { "gs-lzw-late" });
     let inputs = inputs();
+    let encoder = LzwEncoder::tiff().with_early_change(early);
+    let params = format!("<< /EarlyChange {} >>", u8::from(early));
     let mut program = String::new();
     for (i, data) in inputs.iter().enumerate() {
         std::fs::write(dir.file(&format!("{i}.raw")), data).unwrap();
-        std::fs::write(
-            dir.file(&format!("{i}.ours")),
-            LzwEncoder::tiff().encode(data),
-        )
-        .unwrap();
+        std::fs::write(dir.file(&format!("{i}.ours")), encoder.encode(data)).unwrap();
         program += &ps_decode(
             &dir.file(&format!("{i}.ours")),
             &dir.file(&format!("{i}.gsdec")),
-            "/LZWDecode filter",
+            &format!("{params} /LZWDecode filter"),
         );
         program += &ps_encode(
             &dir.file(&format!("{i}.raw")),
             &dir.file(&format!("{i}.gsenc")),
-            "/LZWEncode filter",
+            &format!("{params} /LZWEncode filter"),
         );
     }
     let Some(()) = ghostscript(dir.path(), &program) else {
         return;
     };
 
-    let decoder = LzwDecoder::tiff();
+    let decoder = LzwDecoder::tiff().with_early_change(early);
     for (i, data) in inputs.iter().enumerate() {
         let theirs_decoded = std::fs::read(dir.file(&format!("{i}.gsdec"))).unwrap();
         assert!(
@@ -86,7 +96,7 @@ fn pdf_lzw_against_ghostscript() {
         let ours_decoded = decoder.decode(&theirs, data.len()).unwrap();
         if data.len() < TABLE_FILLS_AT {
             assert!(
-                theirs == LzwEncoder::tiff().encode(data),
+                theirs == encoder.encode(data),
                 "input {i} ({} bytes): Ghostscript encoded differently",
                 data.len()
             );

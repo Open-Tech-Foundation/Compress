@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `LzwDecoder::with_early_change` and `LzwEncoder::with_early_change` select
+  when the code width grows, independently of the bit order. PDF streams with
+  `/EarlyChange 0` now decode, with `LzwDecoder::tiff().with_early_change(false)`;
+  checked both ways against Ghostscript.
+
 ### Fixed
 
 - The `brotli`-tool test passed each flag's value joined to it (`-q0`), which
