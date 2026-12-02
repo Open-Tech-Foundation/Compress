@@ -195,7 +195,7 @@ reference files; a fuzz target per decoder.
 Prometheus remote-write.
 ✅ Done, with a stronger reference than planned: libsnappy itself (C++,
 through its C API from Python's `ctypes`), whose output ours equals byte for
-byte, and which agrees with us on every stream of a corrupted-stream run;
+byte (1.2 and later; 1.1's smaller hash table finds other matches), and which agrees with us on every stream of a corrupted-stream run;
 `snap` both ways, raw and framed. Decoding is about 2.5× slower than
 `snap`'s (which uses `unsafe`): for the optimization pass.
 

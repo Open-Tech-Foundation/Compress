@@ -265,7 +265,8 @@ fn compress_fragment(input: &[u8], table: &mut [u16], out: &mut Vec<u8>) {
     // As Google's `CalculateTableSize` and portable `TableEntry`: the
     // smallest power of two covering the fragment, 256 to 32K entries,
     // indexed by bits 17 and up of the product. Matching them exactly is
-    // what makes the output byte for byte libsnappy's.
+    // what makes the output byte for byte libsnappy's, from 1.2 on: 1.1
+    // capped the table at 16K entries and used bits 18 and up.
     let size = len.next_power_of_two().clamp(1 << 8, 1 << MAX_TABLE_BITS);
     let table = table.get_mut(..size).unwrap_or(&mut []);
     table.fill(0);

@@ -26,6 +26,14 @@ run = "cargo clippy --all-targets --all-features"
 run = "cargo test --all-features --lib --tests"
 env = { OTF_REQUIRE_REFERENCE = "1" }
 
+# Our Snappy encoder is libsnappy's byte for byte from 1.2 on (1.2 doubled
+# its hash table); `test` checks only decoding against an older one. This
+# runs the byte comparison and fails if the libsnappy found is older. CI runs
+# it on Debian 13, which ships 1.2.
+[tasks."test:snappy-bytes"]
+run = "cargo test --all-features --test reference_snappy"
+env = { OTF_REQUIRE_REFERENCE = "1", OTF_REQUIRE_LIBSNAPPY_BYTES = "1" }
+
 # `--all-targets` skips doctests, and the crate-level example is part of the
 # documented contract.
 [tasks."test:doc"]

@@ -74,7 +74,7 @@ speed, below 1 is better for size.
   quality 5, and level with it at 11.
 - **LZW**: within 0.2% of `weezl`'s size, encoding 1.5–1.7× faster, decoding
   at about 0.7× its speed.
-- **Snappy** (written here): byte for byte libsnappy's output, about 1%
+- **Snappy** (written here): byte for byte libsnappy 1.2's output, about 1%
   smaller than `snap`'s; `snap` decodes 2–2.7× faster, with `unsafe`.
 - **LZ4** (written here): level 1 is byte for byte liblz4's. At levels 9 and
   12 ours is 0–3% larger than liblz4's high compression, whose level 12 is
@@ -255,7 +255,7 @@ Decoders decode Google's C Brotli stream at each quality (window 22). Ours wraps
 
 ### Snappy (raw)
 
-Decoders decode our stream, which is byte for byte libsnappy's (C++), as `tests/reference_snappy.rs` checks; `snap` is the main Rust implementation.
+Decoders decode our stream, which is byte for byte libsnappy 1.2's (C++), as `tests/reference_snappy.rs` checks; `snap` is the main Rust implementation.
 
 | Input | Setting | Implementation | Kind | Size | Encode MB/s | Decode MB/s |
 |---|---|---|---|---|---|---|

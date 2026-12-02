@@ -1,8 +1,9 @@
 //! Snappy against Google's C++ library (`libsnappy`), through its C API
 //! from Python's `ctypes`, so neither the crate nor its tests need `unsafe`
-//! or a binding. Both ways on every sample, encodings byte for byte, and a
-//! differential run over corrupted streams: whatever libsnappy accepts we
-//! accept with the same output, and whatever it rejects we reject.
+//! or a binding. Both ways on every sample, encodings byte for byte (against
+//! libsnappy 1.2 or later; see `BYTES_SINCE`), and a differential run over
+//! corrupted streams: whatever libsnappy accepts we accept with the same
+//! output, and whatever it rejects we reject.
 
 #![cfg(feature = "snappy")]
 #![allow(
@@ -23,15 +24,23 @@ use otf_compress::snappy;
 
 /// Python that loads libsnappy and runs `mode` over length-prefixed records
 /// on stdin: `c` compresses each, `d` decompresses each, writing a status
-/// byte (0 ok, 1 refused) and a length-prefixed result per record. Exits 3
-/// if the library is missing.
+/// byte (0 ok, 1 refused) and a length-prefixed result per record; `v`
+/// writes the path of the library file it loaded, whose name carries the
+/// version (`libsnappy.so.1.2.2`). Exits 3 if the library is missing.
 const SCRIPT: &str = r#"
-import ctypes, ctypes.util, struct, sys
+import ctypes, ctypes.util, os, struct, sys
 name = ctypes.util.find_library("snappy") or "libsnappy.so.1"
 try:
     lib = ctypes.CDLL(name)
 except OSError:
     sys.exit(3)
+if sys.argv[1] == "v":
+    for line in open("/proc/self/maps"):
+        fields = line.split()
+        if len(fields) >= 6 and "libsnappy" in fields[-1]:
+            sys.stdout.write(os.path.realpath(fields[-1]))
+            break
+    sys.exit(0)
 size_t = ctypes.c_size_t
 lib.snappy_max_compressed_length.restype = size_t
 lib.snappy_max_compressed_length.argtypes = [size_t]
@@ -142,20 +151,76 @@ fn libsnappy_decodes_ours() {
     }
 }
 
+/// The first libsnappy whose output ours matches byte for byte. 1.2 raised
+/// `kMaxHashTableBits` from 14 to 15, doubling the hash table: older ones
+/// find different matches, equally valid, and we follow the current one.
+const BYTES_SINCE: (u32, u32) = (1, 2);
+
+/// The loaded libsnappy's version, from its file name; `None` if Python or
+/// libsnappy is missing, or the name carries no version.
+fn libsnappy_version() -> Option<(u32, u32)> {
+    let out = Command::new("python3")
+        .args(["-I", "-c", SCRIPT, "v"])
+        .output()
+        .ok()?;
+    let path = String::from_utf8(out.stdout).ok()?;
+    parse_version(&path)
+}
+
+/// `(major, minor)` from a path ending `libsnappy.so.MAJOR.MINOR[.PATCH]`.
+fn parse_version(path: &str) -> Option<(u32, u32)> {
+    let (_, version) = path.rsplit_once("libsnappy.so.")?;
+    let mut parts = version.split('.').map(|p| p.parse::<u32>().ok());
+    Some((parts.next()??, parts.next()??))
+}
+
+#[test]
+fn versions_are_read_from_library_file_names() {
+    assert_eq!(
+        parse_version("/usr/lib/x86_64-linux-gnu/libsnappy.so.1.2.2"),
+        Some((1, 2))
+    );
+    assert_eq!(parse_version("/usr/lib/libsnappy.so.1.1.10"), Some((1, 1)));
+    assert_eq!(parse_version("/usr/lib/libsnappy.so.1"), None);
+    assert_eq!(parse_version(""), None);
+}
+
 /// We decode libsnappy's output, and ours is the same, byte for byte: the
 /// encoder follows `CompressFragment` exactly, hash and table size included.
+/// Against a libsnappy older than `BYTES_SINCE` only the decoding is checked,
+/// unless `OTF_REQUIRE_LIBSNAPPY_BYTES` is set, which makes an old (or
+/// unknown) version a failure, so the CI job that runs the byte comparison
+/// cannot quietly stop running it.
 #[test]
 fn we_decode_libsnappy_and_encode_byte_for_byte_as_it_does() {
     let samples = samples();
     let Some(theirs) = libsnappy("c", &samples) else {
         return;
     };
+    let version = libsnappy_version();
+    let strict = std::env::var_os("OTF_REQUIRE_LIBSNAPPY_BYTES").is_some();
+    // An unknown version is compared: a current library is the likelier.
+    let bytes = version.is_none_or(|v| v >= BYTES_SINCE);
+    assert!(
+        !strict || version.is_some_and(|v| v >= BYTES_SINCE),
+        "OTF_REQUIRE_LIBSNAPPY_BYTES is set but libsnappy is {version:?}, \
+         older than {BYTES_SINCE:?} or unknown"
+    );
+    if !bytes {
+        eprintln!(
+            "libsnappy {version:?} predates {BYTES_SINCE:?}: checking decoding only, \
+             not the bytes"
+        );
+    }
     for (i, (data, theirs)) in samples.iter().zip(theirs).enumerate() {
         let theirs = theirs.unwrap();
         assert!(
             snappy::decompress(&theirs, data.len()).unwrap() == *data,
             "sample {i}: we decoded libsnappy's differently"
         );
+        if !bytes {
+            continue;
+        }
         assert!(
             snappy::compress(data).unwrap() == theirs,
             "sample {i} ({} bytes): our encoding differs from libsnappy's",

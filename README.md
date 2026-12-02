@@ -90,7 +90,7 @@ stream. The full tables, across four inputs, are in
 | zlib, level 6 | 144,716 B · 17 / 219 | zlib: 144,904 B · 27 / 304 | `miniz_oxide`: 144,914 B · 26 / 374; `zlib-rs`¹: 145,651 B · 60 / 712 |
 | Brotli, quality 5 | 133,997 B · 32 / 491 | Google: 133,991 B · 39 / 483 | Dropbox (which ours wraps): same as ours |
 | LZW (TIFF) | 218,261 B · 107 / 124 | — | `weezl`: 218,379 B · 65 / 182 |
-| Snappy | 231,733 B · 347 / 473 | — (ours is byte for byte libsnappy's) | `snap`¹: 234,661 B · 413 / 1,283 |
+| Snappy | 231,733 B · 347 / 473 | — (ours is byte for byte libsnappy 1.2's) | `snap`¹: 234,661 B · 413 / 1,283 |
 | LZ4, level 1 | 233,213 B · 286 / 1,284 | liblz4: 233,213 B · 444 / 3,585 (the same bytes) | `lz4_flex`: 233,284 B · 324 / 1,967 |
 
 ¹ `zlib-rs` uses `unsafe` and SIMD, and `snap` uses `unsafe`, which this crate forbids.
@@ -137,7 +137,7 @@ encoding are separate features because the encoder is much larger to build.
 | **RunLength** (PDF `RunLengthDecode`) | Stops at end-of-data | Byte-identical to Ghostscript |
 | **Brotli** (RFC 7932) | Streaming; the non-standard large-window extension is refused | Qualities 0–11, windows 10–24 bits, streaming with `flush` |
 | **Zstandard** (RFC 8878) | Every block and literals type, multiple and skippable frames, checksums, raw and formatted dictionaries | Levels 1–22, one-shot or streaming with `flush`, optional checksum; raw and trained dictionaries |
-| **Snappy** | Raw; framed (`.sz`, CRC-32C checked, streaming); snappy-java's framing (Kafka) | Raw, byte-identical to libsnappy; framed, one-shot or streaming with `flush` |
+| **Snappy** | Raw; framed (`.sz`, CRC-32C checked, streaming); snappy-java's framing (Kafka) | Raw, byte-identical to libsnappy 1.2+; framed, one-shot or streaming with `flush` |
 | **LZ4** | Blocks; frames (`.lz4`): every block size, linked or independent, XXH32 checked, streaming; concatenated, skippable and legacy frames | Levels 1–12, level 1 byte-identical to liblz4; frames one-shot or streaming with `flush` |
 
 Checksums are always built, and public for any use: `Crc32` and `Crc32c`
@@ -185,7 +185,7 @@ The kinds are `Malformed`, `Truncated`, `LimitExceeded`, `CheckMismatch`
 | RunLength | Ghostscript, byte for byte |
 | Brotli | Google's test vectors; the `brotli` tool both ways at every quality and window |
 | Zstandard | libzstd and the `zstd` tool, both ways, at every level; long mode and trained dictionaries, both ways; each flush, as libzstd's streaming decoder receives it; the zstd repository's golden files; RFC 8878 Appendix A |
-| Snappy | libsnappy (C++), both ways, byte for byte, and on corrupted streams; `snap`, raw and framed, both ways |
+| Snappy | libsnappy (C++), both ways, byte for byte against 1.2+, and on corrupted streams; `snap`, raw and framed, both ways |
 | LZ4 | liblz4, blocks and frames, both ways, level 1 byte for byte, and on corrupted blocks and frames; the `lz4` tool, both ways, every level and block size; `lz4_flex`, both ways |
 | Checksums | XXH32, XXH64 and XXH3 against libxxhash, CRC-32 against zlib, at every length to 2,100 bytes and beyond, seeded and streamed; CRC-32C against its definition and RFC 3720 |
 

@@ -30,6 +30,21 @@ jobs:
       - run: tsr test
       - run: tsr test:doc
 
+  # Ubuntu's libsnappy is 1.1, whose encoder finds different (equally valid)
+  # matches than 1.2's, which ours follows; `test` checks only decoding
+  # against it. Debian 13 ships 1.2, so the byte comparison runs here.
+  snappy-bytes:
+    name: libsnappy 1.2, byte for byte
+    runs-on: ubuntu-latest
+    container: debian:trixie
+    steps:
+      - run: apt-get update && apt-get install -y --no-install-recommends ca-certificates curl git build-essential python3 libsnappy1v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: ./.github/actions/setup-tsr
+      - run: tsr test:snappy-bytes
+
   lint:
     name: fmt, clippy and docs
     runs-on: ubuntu-latest
