@@ -214,6 +214,21 @@ Decoders decode Google's C Brotli stream at each quality (window 22). Ours wraps
 | mapsdatazrh (285 KB) | quality 11 | **otf-compress** | safe Rust | 159647 | 1 | 239 |
 | mapsdatazrh (285 KB) | quality 11 | brotli (Dropbox) | safe Rust | 159647 | 1 | 233 |
 
+### Snappy (raw)
+
+Decoders decode our stream, which is byte for byte libsnappy's (C++), as `tests/reference_snappy.rs` checks; `snap` is the main Rust implementation.
+
+| Input | Setting | Implementation | Kind | Size | Encode MB/s | Decode MB/s |
+|---|---|---|---|---|---|---|
+| alice29.txt (152 KB) | — | **otf-compress** | safe Rust | 86727 | 332 | 451 |
+| alice29.txt (152 KB) | — | snap | Rust, `unsafe` | 88034 | 390 | 1225 |
+| lcet10.txt (426 KB) | — | **otf-compress** | safe Rust | 231733 | 348 | 473 |
+| lcet10.txt (426 KB) | — | snap | Rust, `unsafe` | 234661 | 409 | 1283 |
+| plrabn12.txt (481 KB) | — | **otf-compress** | safe Rust | 314741 | 287 | 411 |
+| plrabn12.txt (481 KB) | — | snap | Rust, `unsafe` | 319267 | 336 | 1055 |
+| mapsdatazrh (285 KB) | — | **otf-compress** | safe Rust | 224966 | 981 | 2019 |
+| mapsdatazrh (285 KB) | — | snap | Rust, `unsafe` | 226506 | 1239 | 4253 |
+
 ### LZW (TIFF dialect)
 
 No common C library offers LZW on its own; decoders decode `weezl`'s stream.

@@ -9,7 +9,7 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-otf-compress = { path = "..", features = ["brotli-encode", "zstd"] }
+otf-compress = { path = "..", features = ["brotli-encode", "zstd", "snappy"] }
 
 # The fuzz crate is deliberately outside the package: it needs nightly and
 # pulls in libfuzzer, neither of which should burden an ordinary build (P1).
@@ -89,6 +89,20 @@ bench = false
 [[bin]]
 name = "deflate_stream"
 path = "fuzz_targets/deflate_stream.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "snappy_decode"
+path = "fuzz_targets/snappy_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "snappy_roundtrip"
+path = "fuzz_targets/snappy_roundtrip.rs"
 test = false
 doc = false
 bench = false

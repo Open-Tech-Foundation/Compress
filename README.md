@@ -2,7 +2,7 @@
 
 # Compress
 
-***Compression for Rust: deflate, gzip, LZW, Brotli, Zstandard and more, built for untrusted input***
+***Compression for Rust: deflate, gzip, LZW, Brotli, Zstandard, Snappy and more, built for untrusted input***
 
 [crates.io](https://crates.io/crates/otf-compress) | [Docs](https://docs.rs/otf-compress) | [Benchmarks](docs/BENCHMARKS.md) | [Plan](docs/PLAN.md)
 
@@ -57,7 +57,7 @@ sink.write_all(&decoder.finish()?)?;
 | 🔒 **Safe on hostile input** | `#![forbid(unsafe_code)]`; every decoder takes an output limit; malformed or truncated input is an error, never a panic; work is linear in input plus output. Every decoder is fuzzed. What is and is not bounded is in [SECURITY.md](SECURITY.md). |
 | 🦀 **Pure Rust, `no_std`** | Builds without `std`, so it runs in embedded, wasm and kernels. No C toolchain, no system libraries. |
 | 📦 **No dependencies by default** | Everything is written here, except Brotli, which uses Dropbox's pure-Rust crates behind an opt-in feature ([P1](docs/PLAN.md#3-principles)). |
-| 🧪 **Checked against references** | Each format is cross-checked, in both directions, against zlib, GNU gzip, libtiff, Ghostscript, Google's brotli and libzstd. |
+| 🧪 **Checked against references** | Each format is cross-checked, in both directions, against zlib, GNU gzip, libtiff, Ghostscript, Google's brotli, libzstd and libsnappy. |
 
 ## Compared with other crates
 
@@ -70,6 +70,7 @@ The usual way to cover these formats in Rust is one crate each:
 | PackBits, RunLength | Written here | Usually hand-rolled per project | — |
 | Brotli | Dropbox's crates, wrapped | `brotli` (Dropbox) | The same codec, with its own API and allocator traits |
 | Zstandard | Written here | `zstd` | Bindings to Meta's C libzstd: needs a C toolchain |
+| Snappy | Written here | `snap` | Pure Rust, with `unsafe` |
 
 What Compress adds is the same shape and the same guarantees across all of
 them: an output limit on every decoder, one error type, bounded-memory
@@ -88,8 +89,9 @@ stream. The full tables, across four inputs, are in
 | zlib, level 6 | 144,716 B · 17 / 219 | zlib: 144,904 B · 27 / 304 | `miniz_oxide`: 144,914 B · 26 / 374; `zlib-rs`¹: 145,651 B · 60 / 712 |
 | Brotli, quality 5 | 133,997 B · 32 / 491 | Google: 133,991 B · 39 / 483 | Dropbox (which ours wraps): same as ours |
 | LZW (TIFF) | 218,261 B · 107 / 124 | — | `weezl`: 218,379 B · 65 / 182 |
+| Snappy | 231,733 B · 347 / 473 | — (ours is byte for byte libsnappy's) | `snap`¹: 234,661 B · 413 / 1,283 |
 
-¹ `zlib-rs` uses `unsafe` and SIMD, which this crate forbids.
+¹ `zlib-rs` uses `unsafe` and SIMD, and `snap` uses `unsafe`, which this crate forbids.
 
 Sizes are within a few percent of the references. Among pure-Rust crates,
 our Zstandard decodes fastest and is the only one that encodes above level 1.
@@ -112,6 +114,7 @@ Requires Rust 1.85+. Each format is a Cargo feature:
 | `lzw` | `lzw` | ✅ |
 | `packbits` | `packbits` | ✅ |
 | `runlength` | `runlength` | ✅ |
+| `snappy` | `snappy` | ✅ |
 | `zstd` | `zstd` | ✅ |
 | `brotli` | `brotli` (decoding) | — |
 | `brotli-encode` | `brotli` (encoding too) | — |
@@ -131,8 +134,9 @@ encoding are separate features because the encoder is much larger to build.
 | **RunLength** (PDF `RunLengthDecode`) | Stops at end-of-data | Byte-identical to Ghostscript |
 | **Brotli** (RFC 7932) | Streaming; the non-standard large-window extension is refused | Qualities 0–11, windows 10–24 bits, streaming with `flush` |
 | **Zstandard** (RFC 8878) | Every block and literals type, multiple and skippable frames, checksums, raw and formatted dictionaries | Levels 1–22, one-shot or streaming, optional checksum |
+| **Snappy** | Raw; framed (`.sz`, CRC-32C checked, streaming); snappy-java's framing (Kafka) | Raw, byte-identical to libsnappy; framed, one-shot or streaming with `flush` |
 
-Checksums are always built: `Crc32`, `Adler32` and `Xxh64`.
+Checksums are always built: `Crc32`, `Crc32c`, `Adler32` and `Xxh64`.
 
 ## The API
 
@@ -175,6 +179,7 @@ The kinds are `Malformed`, `Truncated`, `LimitExceeded`, `CheckMismatch`
 | RunLength | Ghostscript, byte for byte |
 | Brotli | Google's test vectors; the `brotli` tool both ways at every quality and window |
 | Zstandard | libzstd and the `zstd` tool, both ways, at every level; long mode and trained dictionaries; the zstd repository's golden files; RFC 8878 Appendix A |
+| Snappy | libsnappy (C++), both ways, byte for byte, and on corrupted streams; `snap`, raw and framed, both ways |
 
 Where we differ from a specification, we follow the reference implementation
 and say so in the source: Zstandard Huffman codes of 12 bits are accepted, as

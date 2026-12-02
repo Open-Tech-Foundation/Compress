@@ -20,8 +20,9 @@
 //! | `lzw` | [`lzw`] | LZW in the GIF, TIFF and PDF dialects |
 //! | `packbits` | [`packbits`] | PackBits (TIFF, Apple) |
 //! | `runlength` | [`runlength`] | PDF `RunLengthDecode` |
+//! | `snappy` | [`snappy`] | Snappy: raw, framed, and snappy-java's framing |
 //! | `zstd` | [`zstd`] | Zstandard (RFC 8878), with dictionaries |
-//! | *(always)* | | [`Crc32`], [`Adler32`], [`Xxh64`] |
+//! | *(always)* | | [`Crc32`], [`Crc32c`], [`Adler32`], [`Xxh64`] |
 //!
 //! The names the crate had when it was `otf-pixels-compress`
 //! ([`zlib_compress`], [`Inflater`], [`LzwDecoder`], …) remain at the root.
@@ -69,7 +70,12 @@ pub mod deflate;
 pub mod gzip;
 #[cfg(any(feature = "deflate", feature = "zstd"))]
 mod huffman_lengths;
-#[cfg(any(feature = "deflate", feature = "brotli", feature = "zstd"))]
+#[cfg(any(
+    feature = "deflate",
+    feature = "brotli",
+    feature = "snappy",
+    feature = "zstd"
+))]
 mod lifecycle;
 #[cfg(feature = "lzw")]
 pub mod lzw;
@@ -79,12 +85,14 @@ pub mod packbits;
 mod rle;
 #[cfg(feature = "runlength")]
 pub mod runlength;
+#[cfg(feature = "snappy")]
+pub mod snappy;
 #[cfg(feature = "deflate")]
 pub mod zlib;
 #[cfg(feature = "zstd")]
 pub mod zstd;
 
-pub use checksum::{Adler32, Crc32, Xxh64};
+pub use checksum::{Adler32, Crc32, Crc32c, Xxh64};
 // The names `otf-pixels-compress` used, kept working (C0).
 #[cfg(feature = "deflate")]
 pub use deflate::Level;

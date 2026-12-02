@@ -1,6 +1,6 @@
 //! The streaming contract under arbitrary input and arbitrary call
 //! sequences, for every streaming decoder (deflate, zlib, gzip, Brotli,
-//! Zstandard):
+//! Zstandard, framed Snappy):
 //!
 //! - any chunking, empty chunks included, agrees with one-shot decoding:
 //!   the same output, or an error of the same kind;
@@ -13,6 +13,7 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
+use otf_compress::snappy::frame;
 use otf_compress::{Error, ErrorKind, brotli, deflate, gzip, zlib, zstd};
 
 const LIMIT: usize = 1 << 20;
@@ -23,16 +24,18 @@ enum Decoder {
     Gzip(gzip::Decoder),
     Brotli(brotli::Decoder),
     Zstd(zstd::Decoder),
+    Snappy(frame::Decoder),
 }
 
 impl Decoder {
     fn new(which: u8, limit: usize) -> Self {
-        match which % 5 {
+        match which % 6 {
             0 => Self::Deflate(deflate::Decoder::new(limit)),
             1 => Self::Zlib(zlib::Decoder::new(limit)),
             2 => Self::Gzip(gzip::Decoder::new(limit)),
             3 => Self::Brotli(brotli::Decoder::new(limit)),
-            _ => Self::Zstd(zstd::Decoder::new(limit)),
+            4 => Self::Zstd(zstd::Decoder::new(limit)),
+            _ => Self::Snappy(frame::Decoder::new(limit)),
         }
     }
 
@@ -43,6 +46,7 @@ impl Decoder {
             Self::Gzip(d) => d.push(data),
             Self::Brotli(d) => d.push(data),
             Self::Zstd(d) => d.push(data),
+            Self::Snappy(d) => d.push(data),
         }
     }
 
@@ -53,17 +57,19 @@ impl Decoder {
             Self::Gzip(d) => d.finish(),
             Self::Brotli(d) => d.finish(),
             Self::Zstd(d) => d.finish(),
+            Self::Snappy(d) => d.finish(),
         }
     }
 }
 
 fn one_shot(which: u8, data: &[u8], limit: usize) -> Result<Vec<u8>, Error> {
-    match which % 5 {
+    match which % 6 {
         0 => deflate::decompress(data, limit),
         1 => zlib::decompress(data, limit),
         2 => gzip::decompress(data, limit),
         3 => brotli::decompress(data, limit),
-        _ => zstd::decompress(data, limit),
+        4 => zstd::decompress(data, limit),
+        _ => frame::decompress(data, limit),
     }
 }
 

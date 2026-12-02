@@ -18,6 +18,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   matches within 2^8…2^15 bytes, for WebSocket permessage-deflate (RFC 7692).
   Checked against zlib (flush by flush), GNU gzip and `miniz_oxide`; a new
   fuzz target, `deflate_stream`, drives pushes and flushes.
+- Snappy, as the `snappy` feature (default): the raw format both ways,
+  byte for byte what Google's libsnappy produces; the framing format (`.sz`)
+  both ways, with a streaming decoder that holds one chunk and a streaming
+  encoder with `flush`; and decoding of snappy-java's framing, which Kafka
+  uses. Checked against libsnappy (including a differential run over
+  corrupted streams) and `snap`; fuzzed by `snappy_decode`,
+  `snappy_roundtrip` and `streaming_state`.
+- `Crc32c`, the Castagnoli CRC that Snappy's framing format carries.
 - `docs/PLAN.md` gains phases C6–C11: streaming encoders, Snappy, LZ4,
   Zstandard flush and dictionaries, xz and bzip2, and integration features.
 

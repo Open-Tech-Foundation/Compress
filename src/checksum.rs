@@ -1,18 +1,25 @@
-//! The checksums the formats carry: CRC-32, Adler-32 and XXH64.
+//! The checksums the formats carry: CRC-32, CRC-32C, Adler-32 and XXH64.
 //!
 //! PNG and gzip put a CRC-32 on their data (PNG spec §5.5, RFC 1952), zlib an
-//! Adler-32 (RFC 1950 §2.2), and Zstandard the low 32 bits of an XXH64
-//! (RFC 8878 §3.1.1). All are computed incrementally, so a streaming decoder
+//! Adler-32 (RFC 1950 §2.2), Zstandard the low 32 bits of an XXH64
+//! (RFC 8878 §3.1.1), and Snappy's framing format a masked CRC-32C. All are computed incrementally, so a streaming decoder
 //! verifies as bytes arrive rather than buffering to check afterwards.
 
 /// The CRC-32 lookup table, built at compile time.
 ///
 /// The polynomial is the reflected `0xEDB8_8320`, as PNG and zlib both use.
+const CRC_TABLE: [u32; 256] = crc_table(0xEDB8_8320);
+
+/// The CRC-32C (Castagnoli) lookup table: the reflected polynomial
+/// `0x82F6_3B78`, as RFC 3720 (iSCSI) and Snappy's framing format use.
+const CRC32C_TABLE: [u32; 256] = crc_table(0x82F6_3B78);
+
+/// A byte-at-a-time table for the reflected CRC with `polynomial`.
 #[allow(
     clippy::indexing_slicing,
-    reason = "a const block cannot use get_mut; n < 256 is a loop invariant"
+    reason = "a const fn cannot use get_mut; n < 256 is a loop invariant"
 )]
-const CRC_TABLE: [u32; 256] = {
+const fn crc_table(polynomial: u32) -> [u32; 256] {
     let mut table = [0_u32; 256];
     let mut n = 0;
     while n < 256 {
@@ -20,7 +27,7 @@ const CRC_TABLE: [u32; 256] = {
         let mut k = 0;
         while k < 8 {
             c = if c & 1 != 0 {
-                0xEDB8_8320 ^ (c >> 1)
+                polynomial ^ (c >> 1)
             } else {
                 c >> 1
             };
@@ -30,7 +37,7 @@ const CRC_TABLE: [u32; 256] = {
         n += 1;
     }
     table
-};
+}
 
 /// An incremental CRC-32, as specified for PNG chunks.
 #[derive(Debug, Clone, Copy)]
@@ -74,6 +81,52 @@ impl Crc32 {
 }
 
 impl Default for Crc32 {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// An incremental CRC-32C (Castagnoli), as Snappy's framing format and
+/// iSCSI (RFC 3720 §B.4) use.
+#[derive(Debug, Clone, Copy)]
+pub struct Crc32c {
+    state: u32,
+}
+
+impl Crc32c {
+    /// A fresh checksum.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self { state: 0xFFFF_FFFF }
+    }
+
+    /// Fold `bytes` into the checksum.
+    pub fn update(&mut self, bytes: &[u8]) {
+        let mut state = self.state;
+        for &byte in bytes {
+            let index = ((state ^ u32::from(byte)) & 0xFF) as usize;
+            let entry = CRC32C_TABLE.get(index).copied().unwrap_or(0);
+            state = entry ^ (state >> 8);
+        }
+        self.state = state;
+    }
+
+    /// The checksum of everything folded in so far.
+    #[must_use]
+    pub const fn finish(self) -> u32 {
+        self.state ^ 0xFFFF_FFFF
+    }
+
+    /// The checksum of `bytes` in one call.
+    #[must_use]
+    pub fn of(bytes: &[u8]) -> u32 {
+        let mut crc = Self::new();
+        crc.update(bytes);
+        crc.finish()
+    }
+}
+
+impl Default for Crc32c {
     fn default() -> Self {
         Self::new()
     }
@@ -301,6 +354,23 @@ mod tests {
             0xAE42_6082,
             "the IEND chunk CRC in every PNG"
         );
+    }
+
+    /// RFC 3720 §B.4's vectors, and the common check value.
+    #[test]
+    fn crc32c_matches_known_vectors() {
+        assert_eq!(Crc32c::of(b""), 0);
+        assert_eq!(Crc32c::of(b"123456789"), 0xE306_9283);
+        assert_eq!(Crc32c::of(&[0; 32]), 0x8A91_36AA);
+        assert_eq!(Crc32c::of(&[0xFF; 32]), 0x62A8_AB43);
+        let ascending: Vec<u8> = (0..32).collect();
+        assert_eq!(Crc32c::of(&ascending), 0x46DD_794E);
+        let descending: Vec<u8> = (0..32).rev().collect();
+        assert_eq!(Crc32c::of(&descending), 0x113F_DB5C);
+        let mut crc = Crc32c::new();
+        crc.update(b"1234");
+        crc.update(b"56789");
+        assert_eq!(crc.finish(), 0xE306_9283);
     }
 
     #[test]

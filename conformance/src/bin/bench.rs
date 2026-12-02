@@ -19,7 +19,7 @@ use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use otf_compress::{LzwDecoder, LzwEncoder, brotli, deflate::Level, zlib, zstd};
+use otf_compress::{LzwDecoder, LzwEncoder, brotli, deflate::Level, snappy, zlib, zstd};
 
 fn median(mut f: impl FnMut()) -> Duration {
     let mut runs = Vec::new();
@@ -312,6 +312,32 @@ fn main() {
             ];
             compare(name, data, &format!("quality {quality}"), 0, &contenders);
         }
+    }
+
+    header(
+        "Snappy (raw)",
+        "Decoders decode our stream, which is byte for byte libsnappy's (C++), as \
+         `tests/reference_snappy.rs` checks; `snap` is the main Rust implementation.",
+    );
+    for (name, data) in &inputs {
+        let n = data.len();
+        let contenders = [
+            Contender {
+                name: "otf-compress",
+                kind: "safe Rust",
+                encode: Some(Box::new(|| snappy::compress(data).unwrap())),
+                decode: Box::new(|p| snappy::decompress(p, n).unwrap()),
+            },
+            Contender {
+                name: "snap",
+                kind: "Rust, `unsafe`",
+                encode: Some(Box::new(|| {
+                    ::snap::raw::Encoder::new().compress_vec(data).unwrap()
+                })),
+                decode: Box::new(|p| ::snap::raw::Decoder::new().decompress_vec(p).unwrap()),
+            },
+        ];
+        compare(name, data, "—", 0, &contenders);
     }
 
     header(
