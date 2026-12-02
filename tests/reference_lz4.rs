@@ -579,7 +579,10 @@ fn the_lz4_tool_and_we_agree_on_every_frame_option() {
         &["-l"],
         &["-l", "-9"],
     ] {
-        let Some(theirs) = lz4_tool(flags, &data) else {
+        // Given a file, the tool reads it and not stdin, which then gets
+        // nothing: writing to a pipe it never reads would fail.
+        let stdin: &[u8] = if flags.contains(&path) { &[] } else { &data };
+        let Some(theirs) = lz4_tool(flags, stdin) else {
             return;
         };
         assert!(

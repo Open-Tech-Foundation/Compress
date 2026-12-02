@@ -72,6 +72,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - The `brotli`-tool test passed each flag's value joined to it (`-q0`), which
   the tool rejects; it now passes them as separate arguments (`-q 0`).
+- The `lz4`-tool test piped its input to `lz4 --content-size FILE`, which
+  reads the file and not stdin, so the write failed with a broken pipe; it
+  now sends nothing on stdin when the tool reads a file.
 
 ## [0.2.0] - 2026-12-02
 
