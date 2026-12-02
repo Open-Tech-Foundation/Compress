@@ -1,6 +1,6 @@
 [package]
 name = "otf-compress"
-description = "Compression in pure Rust: deflate, zlib, LZW and checksums. No dependencies, no_std, built for untrusted input."
+description = "Compression for Rust: deflate, zlib, gzip, LZW, PackBits, Brotli and Zstandard behind one API. Every decoder takes an output limit; no_std; built for untrusted input."
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.85"
@@ -9,7 +9,7 @@ readme = "README.md"
 repository = "https://github.com/Open-Tech-Foundation/Compress"
 authors = ["The OpenTF Authors"]
 categories = ["compression", "no-std", "encoding"]
-keywords = ["deflate", "zlib", "lzw", "compression", "no_std"]
+keywords = ["compression", "zstd", "brotli", "gzip", "deflate"]
 exclude = ["/fuzz", "/docs", "/scripts", "/.github", "/conformance", "/AGENTS.md", "/tasks.toml", "/release.toml"]
 
 # P1: no dependencies, except pure-Rust crates from a top-tier provider,

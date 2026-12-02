@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- The crates.io description and keywords name every format: the old ones
+  listed only deflate, zlib and LZW, and said "No dependencies", which no
+  longer holds with the `brotli` feature.
+
 ### Added
 
 - One contract for every streaming decoder (deflate, zlib, gzip, Brotli,
