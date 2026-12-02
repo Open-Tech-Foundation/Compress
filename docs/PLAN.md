@@ -28,8 +28,8 @@ The repository is general-purpose: anyone can use it, not just OTF projects.
 
 ### In scope
 - Lossless general-purpose compression formats and their framing (§4).
-- The checksums those formats carry (CRC32, Adler-32, XXH64), because a decoder
-  must verify them.
+- The checksums those formats carry (CRC-32, CRC-32C, CRC-64, Adler-32, XXH64,
+  and SHA-256 for xz only), because a decoder must verify them.
 - One-shot and streaming APIs.
 
 ### Out of scope
@@ -156,8 +156,71 @@ Same gates as C4, against the `zstd` tool.
 the `zstd` tool and libzstd at every level. Not written: dictionaries and
 long-distance matching (decoding supports both).
 
-### Later, on demand
-LZMA / xz, bzip2 — when ES-Runtime's archives need them.
+### C6 — Streaming deflate, zlib and gzip encoders
+`Encoder` for each (`push` / `flush` / `finish`), as Brotli's and Zstandard's.
+`flush` takes a mode: **sync** (an empty stored block, `00 00 FF FF`, so the
+peer can decode everything so far) and **full** (sync, and the window is
+forgotten, so decoding can restart there). A raw-deflate encoder can limit its
+window to 2^8…2^15 bytes, as RFC 7692 permessage-deflate negotiates with
+`*_max_window_bits`.
+
+**Done when**
+- Any split of the input into pushes and flushes decodes, with zlib and
+  `flate2`, to the input; with no flushes the output equals one-shot
+  `compress`, byte for byte.
+- After a sync flush, zlib's inflate with `Z_SYNC_FLUSH` returns every byte
+  pushed so far; after a full flush, a fresh raw inflater started at that point
+  decodes the rest.
+- With a window of 2^n, no match reaches back more than 2^n bytes (checked by
+  decoding with zlib at `windowBits` n).
+- gzip streams decode with the `gzip` tool.
+- **Unlocks:** `CompressionStream` and archive writing in ES-Runtime without
+  `flate2`; WebSocket permessage-deflate.
+
+### C7 — Snappy
+Raw block format and the framing format (`sNaPpY`, masked CRC-32C), both
+directions; Kafka's xerial framing decoded.
+
+**Done when** the C++ library (through the `snap` crate's reference tests) and
+`snap` decode ours and we decode theirs, including the framing format's
+reference files; a fuzz target per decoder.
+**Unlocks:** MongoDB `OP_COMPRESSED` in ES-Runtime; Kafka, Parquet,
+Prometheus remote-write.
+
+### C8 — LZ4
+Block format and frame format (content checksum, block checksums, linked and
+independent blocks, content size), both directions.
+
+**Done when** the `lz4` tool and liblz4 decode ours and we decode theirs at
+every compression level and block size; a fuzz target per decoder.
+**Unlocks:** Kafka, Cassandra, ClickHouse, Parquet.
+
+### C9 — Zstandard: flush and dictionaries
+`Encoder::flush` (end the block so the peer can decode what it has), and
+compressing with a dictionary, raw and trained.
+
+**Done when** libzstd decodes flushed and dictionary-compressed streams,
+including with dictionaries trained by `zstd --train`; sizes with a dictionary
+are recorded against libzstd's.
+**Unlocks:** HTTP Compression Dictionary Transport (`dcz`, RFC 9842) in C11.
+
+### C10 — xz / LZMA2 decode, then bzip2
+The xz container (the xz file format 1.2.1), LZMA and LZMA2, with
+CRC-32, CRC-64 and SHA-256 checks (SHA-256 written here, for this check only).
+Then bzip2 both directions.
+
+**Done when** output of `xz` at every preset (and `--extreme`), `lzma`
+(`.lzma`), and the xz test files decode exactly; `bzip2` decodes ours and we
+decode its output at every block size, including multi-stream files.
+**Unlocks:** `.tar.xz` and `.tar.bz2` in Win-CLI's `tar.exe` and ES-Runtime's
+archives.
+
+### C11 — Integration features
+- `std::io::Read` / `Write` adapters behind the `std` feature.
+- Decoding into a buffer the caller supplies.
+- xz / LZMA2 encoding.
+- Brotli and zstd compression with a shared dictionary for HTTP's
+  Compression Dictionary Transport (`dcb`, `dcz`).
 
 ---
 
@@ -168,7 +231,10 @@ LZMA / xz, bzip2 — when ES-Runtime's archives need them.
 | Pixels | C0 | Codecs depend on `otf-compress` |
 | otf-fonts | C2 | WOFF and WOFF2 decoding |
 | PDF | C1 | Replace `flate2`, own LZW and RunLength filters |
-| ES-Runtime | C1–C5 | Replace external crates one format at a time, each switch benchmarked |
+| ES-Runtime | C1–C6 | Replace external crates one format at a time, each switch benchmarked; Snappy (C7) for MongoDB compression |
+| PDF | C6 (0.3.0) | Its own LZW filter, now that `EarlyChange 0` decodes here |
+| Win-CLI | C10 | `bzip2` crate; xz in `tar.exe` |
+| WorkerOS, release | C6 | `miniz_oxide`, `flate2` |
 
 ---
 
