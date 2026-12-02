@@ -1,7 +1,7 @@
 [package]
 name = "otf-compress"
 description = "Compression for Rust: deflate, zlib, gzip, Zstandard, Brotli, Snappy, LZ4, LZW, PackBits and RunLength behind one API. Every decoder takes an output limit; no_std; built for untrusted input."
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.85"
 license = "Apache-2.0"
