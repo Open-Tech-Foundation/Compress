@@ -1,4 +1,4 @@
-# Generated from release.toml by `release` · sha256:265035a225fe9fe638a9d04f8297fd7f3e9be6f3c9589580b35ba42f22654256
+# Generated from release.toml by `release` · sha256:7bbee5e1d27bcfeeeae09b64dd7f6c28329a39598fc217203c359f9a62e047c2
 name: Release
 
 on:
@@ -18,14 +18,14 @@ jobs:
     outputs:
       should_release: ${{ steps.check.outputs.should_release }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
       - name: Install release
         shell: bash
         env:
-          OTF_RELEASE_VERSION: v0.42.0
-        run: curl -fsSL https://raw.githubusercontent.com/Open-Tech-Foundation/release/v0.42.0/install.sh | bash
+          OTF_RELEASE_VERSION: v0.43.0
+        run: curl -fsSL https://raw.githubusercontent.com/Open-Tech-Foundation/release/v0.43.0/install.sh | bash
       - name: Expose release command
         shell: bash
         run: |
@@ -43,15 +43,15 @@ jobs:
     if: needs.check-release.outputs.should_release == 'true'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
       - uses: dtolnay/rust-toolchain@stable
       - name: Install release
         shell: bash
         env:
-          OTF_RELEASE_VERSION: v0.42.0
-        run: curl -fsSL https://raw.githubusercontent.com/Open-Tech-Foundation/release/v0.42.0/install.sh | bash
+          OTF_RELEASE_VERSION: v0.43.0
+        run: curl -fsSL https://raw.githubusercontent.com/Open-Tech-Foundation/release/v0.43.0/install.sh | bash
       - name: Expose release command
         shell: bash
         run: |
