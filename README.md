@@ -141,8 +141,23 @@ Every format module has the same shape:
 | `compress(data, …)` | Encode a whole input, at a level where the format has one; gzip, Brotli and Zstandard also have `compress_with` for more settings |
 | `Encoder::new(options)`, `push`, `finish` | Encode incrementally (Brotli and Zstandard) |
 
-Errors are one type, `otf_compress::Error`, which names the format and says
-what was wrong. The names from `otf-pixels-compress` (`zlib_compress`,
+Errors are one type, `otf_compress::Error`, which names the format, says
+what was wrong, and has a `kind()` to act on without reading the message:
+
+```rust
+use otf_compress::ErrorKind;
+
+match zstd::decompress(&body, LIMIT) {
+    Ok(data) => serve(data),
+    Err(e) if e.kind() == ErrorKind::LimitExceeded => reject_as_too_large(),
+    Err(e) if e.kind() == ErrorKind::Truncated => wait_for_more(),
+    Err(e) => reject_as_invalid(e),
+}
+```
+
+The kinds are `Malformed`, `Truncated`, `LimitExceeded`, `CheckMismatch`
+(corruption caught by a checksum or declared length), `Unsupported`,
+`Dictionary`, `InvalidArgument` and `Usage` (a call out of order). The names from `otf-pixels-compress` (`zlib_compress`,
 `Inflater`, `LzwDecoder`, …) still work at the crate root.
 
 ## Checked against

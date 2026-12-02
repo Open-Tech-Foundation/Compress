@@ -27,10 +27,7 @@ impl Lifecycle {
         match self {
             Self::Failed(error) => Some(Err(error.clone())),
             _ if data.is_empty() => Some(Ok(Vec::new())),
-            Self::Finished => Some(Err(Error::malformed(
-                format,
-                "input was pushed after finish",
-            ))),
+            Self::Finished => Some(Err(Error::usage(format, "input was pushed after finish"))),
             Self::Open => None,
         }
     }

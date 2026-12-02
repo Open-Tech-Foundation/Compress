@@ -2,8 +2,8 @@
 //! sequences, for every streaming decoder (deflate, zlib, gzip, Brotli,
 //! Zstandard):
 //!
-//! - any chunking, empty chunks included, agrees with one-shot decoding,
-//!   output and error alike;
+//! - any chunking, empty chunks included, agrees with one-shot decoding:
+//!   the same output, or an error of the same kind;
 //! - output never passes the limit;
 //! - after an error, every call returns that same error;
 //! - after `finish`, input is an error and `finish` returns nothing.
@@ -13,7 +13,7 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use otf_compress::{Error, brotli, deflate, gzip, zlib, zstd};
+use otf_compress::{Error, ErrorKind, brotli, deflate, gzip, zlib, zstd};
 
 const LIMIT: usize = 1 << 20;
 
@@ -112,7 +112,12 @@ fuzz_target!(|input: &[u8]| {
 
     match (&expected, &result) {
         (Ok(whole), Ok(())) => assert_eq!(*whole, out, "streaming and one-shot disagree"),
-        (Err(_), Err(_)) => {}
+        // The same input fails the same way, whatever its chunking; only
+        // whether the limit or a later fault is met first may differ.
+        (Err(a), Err(b)) => assert!(
+            a.kind() == b.kind() || a.kind() == ErrorKind::LimitExceeded || b.kind() == ErrorKind::LimitExceeded,
+            "one-shot {a}, streamed {b}"
+        ),
         _ => panic!(
             "one-shot {:?}, streamed {:?}",
             expected.as_ref().map(Vec::len),

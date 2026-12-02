@@ -110,7 +110,7 @@ impl Decoder {
         let mut out = Vec::new();
         self.inflater.decode_into(&mut out)?;
         if !self.inflater.is_finished() {
-            return Err(crate::Error::malformed("deflate", "stream is truncated"));
+            return Err(crate::Error::truncated("deflate", "stream is truncated"));
         }
         Ok(out)
     }

@@ -44,8 +44,8 @@ impl Level {
     /// Returns [`Error`] outside 0..=9.
     pub fn new(level: u8) -> Result<Self> {
         if level > 9 {
-            return Err(Error::malformed(
-                "level",
+            return Err(Error::argument(
+                "deflate",
                 format!("compression level must be 0..=9, got {level}"),
             ));
         }

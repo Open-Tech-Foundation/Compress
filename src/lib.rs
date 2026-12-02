@@ -95,26 +95,69 @@ pub use lzw::{BitOrder, LzwDecoder, LzwEncoder};
 use alloc::string::String;
 use core::fmt;
 
-/// A compression or checksum failure.
+/// What kind of failure an [`Error`] is, so a caller can act on it without
+/// reading its message.
 ///
-/// Always caused by malformed input or by a caller-declared bound being
-/// exceeded — never by an internal invariant, which is why there is no
-/// "internal error" variant to handle.
+/// New kinds may be added, so a `match` needs a wildcard arm.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ErrorKind {
+    /// The data is not valid for its format.
+    Malformed,
+    /// The input ended before the data did: more input might complete it.
+    Truncated,
+    /// Decoding would pass the output limit, or a fixed limit of the format
+    /// or of this crate (such as gzip's 64 KiB header fields).
+    LimitExceeded,
+    /// A checksum, or a declared length, does not match the data: the data
+    /// was corrupted.
+    CheckMismatch,
+    /// The data is valid but uses a feature this crate does not support,
+    /// such as a zlib preset dictionary.
+    Unsupported,
+    /// A dictionary is missing, is not the one a Zstandard frame names, or
+    /// is itself malformed.
+    Dictionary,
+    /// A setting passed in is out of range: a level, a window, a header field.
+    InvalidArgument,
+    /// A call made out of order, such as input after `finish`.
+    Usage,
+}
+
+/// A compression or decompression failure: its [`ErrorKind`], the format,
+/// and what went wrong in words.
+///
+/// Always caused by the input, by a limit, or by the caller's settings or
+/// calls — never by an internal invariant.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Error {
+    kind: ErrorKind,
     /// Which format the bytes claimed to be, for the caller's message.
     format: &'static str,
     detail: String,
 }
 
 impl Error {
-    /// Report bytes that are invalid for `format`.
+    /// An error of `kind` for `format`.
     #[must_use]
-    pub fn malformed(format: &'static str, detail: impl Into<String>) -> Self {
+    pub fn new(kind: ErrorKind, format: &'static str, detail: impl Into<String>) -> Self {
         Self {
+            kind,
             format,
             detail: detail.into(),
         }
+    }
+
+    /// Report bytes that are invalid for `format`: [`ErrorKind::Malformed`].
+    #[must_use]
+    pub fn malformed(format: &'static str, detail: impl Into<String>) -> Self {
+        Self::new(ErrorKind::Malformed, format, detail)
+    }
+
+    /// What kind of failure this is.
+    #[must_use]
+    pub const fn kind(&self) -> ErrorKind {
+        self.kind
     }
 
     /// The format tag, suitable for a caller's own error type.
@@ -130,9 +173,52 @@ impl Error {
     }
 }
 
+/// One constructor per kind, for the crate's own use. Each kind arises only
+/// in some formats, so a build without those formats leaves some unused.
+#[allow(dead_code, reason = "which are used depends on the formats built")]
+impl Error {
+    pub(crate) fn truncated(format: &'static str, detail: impl Into<String>) -> Self {
+        Self::new(ErrorKind::Truncated, format, detail)
+    }
+
+    pub(crate) fn limit(format: &'static str, detail: impl Into<String>) -> Self {
+        Self::new(ErrorKind::LimitExceeded, format, detail)
+    }
+
+    pub(crate) fn check(format: &'static str, detail: impl Into<String>) -> Self {
+        Self::new(ErrorKind::CheckMismatch, format, detail)
+    }
+
+    pub(crate) fn unsupported(format: &'static str, detail: impl Into<String>) -> Self {
+        Self::new(ErrorKind::Unsupported, format, detail)
+    }
+
+    pub(crate) fn dictionary(format: &'static str, detail: impl Into<String>) -> Self {
+        Self::new(ErrorKind::Dictionary, format, detail)
+    }
+
+    pub(crate) fn argument(format: &'static str, detail: impl Into<String>) -> Self {
+        Self::new(ErrorKind::InvalidArgument, format, detail)
+    }
+
+    pub(crate) fn usage(format: &'static str, detail: impl Into<String>) -> Self {
+        Self::new(ErrorKind::Usage, format, detail)
+    }
+}
+
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "malformed {} data: {}", self.format, self.detail)
+        let (format, detail) = (self.format, &self.detail);
+        match self.kind {
+            ErrorKind::Truncated => write!(f, "truncated {format} data: {detail}"),
+            ErrorKind::LimitExceeded => write!(f, "{format} data over a limit: {detail}"),
+            ErrorKind::CheckMismatch => write!(f, "corrupt {format} data: {detail}"),
+            ErrorKind::Unsupported => write!(f, "unsupported {format} feature: {detail}"),
+            ErrorKind::Dictionary => write!(f, "{format} dictionary problem: {detail}"),
+            ErrorKind::InvalidArgument => write!(f, "invalid {format} setting: {detail}"),
+            ErrorKind::Usage => write!(f, "{format} called out of order: {detail}"),
+            ErrorKind::Malformed => write!(f, "malformed {format} data: {detail}"),
+        }
     }
 }
 

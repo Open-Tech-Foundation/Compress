@@ -169,7 +169,7 @@ impl Decoder {
             );
             let produced = buffer.get(..output_offset).unwrap_or(&[]);
             if self.produced + produced.len() > self.limit {
-                return Err(Error::malformed(
+                return Err(Error::limit(
                     "brotli",
                     format!("stream expands beyond the {} byte limit", self.limit),
                 ));
@@ -200,7 +200,7 @@ impl Decoder {
         if self.finished {
             Ok(Vec::new())
         } else {
-            Err(Error::malformed("brotli", "stream is truncated"))
+            Err(Error::truncated("brotli", "stream is truncated"))
         }
     }
 

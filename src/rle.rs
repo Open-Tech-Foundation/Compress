@@ -60,14 +60,14 @@ pub(crate) fn decode(data: &[u8], limit: usize, dialect: Dialect) -> Result<(Vec
             129..=255 => (257 - usize::from(header), false),
         };
         if out.len() + len > limit {
-            return Err(Error::malformed(
+            return Err(Error::limit(
                 format,
                 format!("data expands beyond the {limit} byte limit"),
             ));
         }
         if literal {
             let Some(run) = data.get(pos..pos + len) else {
-                return Err(Error::malformed(
+                return Err(Error::truncated(
                     format,
                     format!("a literal run of {len} bytes is cut short at byte {pos}"),
                 ));
@@ -76,7 +76,7 @@ pub(crate) fn decode(data: &[u8], limit: usize, dialect: Dialect) -> Result<(Vec
             pos += len;
         } else {
             let Some(&byte) = data.get(pos) else {
-                return Err(Error::malformed(
+                return Err(Error::truncated(
                     format,
                     format!("a repeat run is missing its byte at {pos}"),
                 ));

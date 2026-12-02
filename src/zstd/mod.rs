@@ -75,8 +75,14 @@ impl Dictionary {
     ///
     /// # Errors
     ///
-    /// Returns [`Error`] for a malformed formatted dictionary.
+    /// Returns [`Error`] of kind [`ErrorKind::Dictionary`](crate::ErrorKind)
+    /// for a malformed formatted dictionary.
     pub fn new(bytes: &[u8]) -> Result<Self> {
+        Self::parse(bytes)
+            .map_err(|e| Error::dictionary("zstd", format!("in the dictionary: {}", e.detail())))
+    }
+
+    fn parse(bytes: &[u8]) -> Result<Self> {
         if bytes.len() < 8 || le(bytes.get(..4).unwrap_or(&[])) != u64::from(DICTIONARY_MAGIC) {
             return Ok(Self {
                 id: 0,
@@ -297,10 +303,10 @@ impl Decoder {
     /// Returns [`Error`] if a frame is incomplete or there was no frame.
     fn finish_inner(&mut self) -> Result<Vec<u8>> {
         if self.frame.is_some() || self.skipping > 0 || !self.input.is_empty() {
-            return Err(Error::malformed("zstd", "the input ends inside a frame"));
+            return Err(Error::truncated("zstd", "the input ends inside a frame"));
         }
         if self.frames == 0 {
-            return Err(Error::malformed("zstd", "the input holds no frame"));
+            return Err(Error::truncated("zstd", "the input holds no frame"));
         }
         if self.whole {
             self.emitted = self.history.len();
@@ -340,7 +346,7 @@ impl Decoder {
                 let actual = hasher.finish() as u32;
                 let declared = le(bytes) as u32;
                 if actual != declared {
-                    return Err(Error::malformed(
+                    return Err(Error::check(
                         "zstd",
                         format!(
                             "checksum mismatch: frame declares {declared:#010x}, content is {actual:#010x}"
@@ -478,7 +484,7 @@ impl Decoder {
             (_, 0) => self.dictionary.is_some(),
             (Some(dictionary), id) if dictionary.id == id => true,
             (Some(dictionary), id) => {
-                return Err(Error::malformed(
+                return Err(Error::dictionary(
                     "zstd",
                     format!(
                         "the frame needs dictionary {id}, but dictionary {} was given",
@@ -487,7 +493,7 @@ impl Decoder {
                 ));
             }
             (None, id) => {
-                return Err(Error::malformed(
+                return Err(Error::dictionary(
                     "zstd",
                     format!("the frame needs dictionary {id}"),
                 ));
@@ -565,7 +571,7 @@ impl Decoder {
         if let Some(frame) = self.frame.take() {
             if let Some(declared) = frame.content_size {
                 if declared != frame.size {
-                    return Err(Error::malformed(
+                    return Err(Error::check(
                         "zstd",
                         format!(
                             "the frame declares {declared} bytes but holds {}",
@@ -771,7 +777,7 @@ fn block_too_large(size: usize, max: usize) -> Error {
 }
 
 fn over_limit(limit: usize) -> Error {
-    Error::malformed(
+    Error::limit(
         "zstd",
         format!("the data expands beyond the {limit} byte limit"),
     )

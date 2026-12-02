@@ -36,7 +36,7 @@ impl Level {
     /// Returns [`Error`] outside 1..=22.
     pub fn new(level: u8) -> Result<Self> {
         if !(1..=22).contains(&level) {
-            return Err(Error::malformed(
+            return Err(Error::argument(
                 "zstd",
                 format!("level {level} is outside 1..=22"),
             ));
@@ -290,10 +290,7 @@ impl Encoder {
     /// Returns [`Error`] after [`Encoder::finish`].
     pub fn push(&mut self, data: &[u8]) -> Result<Vec<u8>> {
         if self.finished {
-            return Err(Error::malformed(
-                "zstd",
-                "the frame has already been finished",
-            ));
+            return Err(Error::usage("zstd", "the frame has already been finished"));
         }
         let mut out = self.start();
         self.checksum.update(data);
@@ -316,10 +313,7 @@ impl Encoder {
     /// Returns [`Error`] if called twice.
     pub fn finish(&mut self) -> Result<Vec<u8>> {
         if self.finished {
-            return Err(Error::malformed(
-                "zstd",
-                "the frame has already been finished",
-            ));
+            return Err(Error::usage("zstd", "the frame has already been finished"));
         }
         let mut out = self.start();
         let end = self.buffer.len();

@@ -254,7 +254,7 @@ impl BitReader {
 
 /// The error for a stream that ended mid-symbol.
 fn truncated() -> Error {
-    Error::malformed("deflate", "stream ended in the middle of a symbol")
+    Error::truncated("deflate", "stream ended in the middle of a symbol")
 }
 
 /// The maximum code length DEFLATE permits.
@@ -784,9 +784,9 @@ impl Inflater {
 /// Reject output that would take `produced` past `limit`.
 fn check_limit(produced: usize, adding: usize, limit: usize) -> Step<()> {
     if produced.saturating_add(adding) > limit {
-        return Err(Halt::Fatal(Error::malformed(
+        return Err(Halt::Fatal(Error::limit(
             "deflate",
-            format!("stream expands beyond the {limit} byte limit implied by the image header"),
+            format!("stream expands beyond the {limit} byte limit"),
         )));
     }
     Ok(())
@@ -1109,7 +1109,7 @@ impl ZlibStream {
         }
         self.ended = true;
         if self.header.len() < 2 {
-            return Err(Error::malformed(
+            return Err(Error::truncated(
                 "zlib",
                 "stream is shorter than its 2-byte header",
             ));
@@ -1125,7 +1125,7 @@ impl ZlibStream {
         self.collect_trailer(&leftover);
 
         if self.trailer.len() < 4 {
-            return Err(Error::malformed(
+            return Err(Error::truncated(
                 "zlib",
                 "stream is missing its Adler-32 trailer",
             ));
@@ -1138,7 +1138,7 @@ impl ZlibStream {
         ]);
         let actual = self.adler.finish();
         if actual != expected {
-            return Err(Error::malformed(
+            return Err(Error::check(
                 "zlib",
                 format!(
                     "Adler-32 mismatch: stream declares {expected:#010x}, data is {actual:#010x}"
@@ -1154,14 +1154,14 @@ fn validate_zlib_header(header: &[u8]) -> Result<()> {
     let (&cmf, &flg) = match (header.first(), header.get(1)) {
         (Some(cmf), Some(flg)) => (cmf, flg),
         _ => {
-            return Err(Error::malformed(
+            return Err(Error::truncated(
                 "zlib",
                 "stream is shorter than its 2-byte header",
             ));
         }
     };
     if cmf & 0x0F != 8 {
-        return Err(Error::malformed(
+        return Err(Error::unsupported(
             "zlib",
             format!("compression method {} is not deflate", cmf & 0x0F),
         ));
@@ -1172,7 +1172,7 @@ fn validate_zlib_header(header: &[u8]) -> Result<()> {
     if flg & 0x20 != 0 {
         // A preset dictionary would change what the back-references mean, and
         // PNG forbids it (PNG spec §10.3).
-        return Err(Error::malformed(
+        return Err(Error::unsupported(
             "zlib",
             "preset dictionaries are not supported",
         ));

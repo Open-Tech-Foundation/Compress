@@ -122,20 +122,20 @@ pub fn compress_with(data: &[u8], level: Level, header: &Header) -> Result<Vec<u
     out.extend_from_slice(&[header.xfl, header.os]);
     if let Some(extra) = &header.extra {
         let len = u16::try_from(extra.len())
-            .map_err(|_| Error::malformed("gzip", "the extra field is longer than 65,535 bytes"))?;
+            .map_err(|_| Error::argument("gzip", "the extra field is longer than 65,535 bytes"))?;
         out.extend_from_slice(&len.to_le_bytes());
         out.extend_from_slice(extra);
     }
     for (field, what) in [(&header.name, "file name"), (&header.comment, "comment")] {
         if let Some(text) = field {
             if text.contains(&0) {
-                return Err(Error::malformed(
+                return Err(Error::argument(
                     "gzip",
                     format!("the {what} contains a zero byte"),
                 ));
             }
             if text.len() > MAX_FIELD {
-                return Err(Error::malformed(
+                return Err(Error::argument(
                     "gzip",
                     format!("the {what} is longer than {MAX_FIELD} bytes"),
                 ));
@@ -316,10 +316,10 @@ impl Decoder {
         let mut out = Vec::new();
         self.run(&mut out, true)?;
         if self.in_member {
-            return Err(Error::malformed("gzip", "the last member is truncated"));
+            return Err(Error::truncated("gzip", "the last member is truncated"));
         }
         if self.members == 0 {
-            return Err(Error::malformed("gzip", "the input holds no gzip member"));
+            return Err(Error::truncated("gzip", "the input holds no gzip member"));
         }
         Ok(out)
     }
@@ -374,7 +374,7 @@ impl Decoder {
                         ));
                     }
                     3 if byte != DEFLATE => {
-                        return Err(Error::malformed(
+                        return Err(Error::unsupported(
                             "gzip",
                             format!("compression method {byte} is not deflate"),
                         ));
@@ -425,7 +425,7 @@ impl Decoder {
                     }
                 } else if text.len() == MAX_FIELD {
                     let what = if is_name { "file name" } else { "comment" };
-                    return Err(Error::malformed(
+                    return Err(Error::limit(
                         "gzip",
                         format!("the {what} is longer than {MAX_FIELD} bytes"),
                     ));
@@ -439,7 +439,7 @@ impl Decoder {
                     let declared = u16::from_le_bytes([lo, hi]);
                     let actual = self.header_crc.finish() as u16;
                     if declared != actual {
-                        return Err(Error::malformed(
+                        return Err(Error::check(
                             "gzip",
                             format!(
                                 "header CRC mismatch: header declares {declared:#06x}, header is {actual:#06x}"
@@ -457,7 +457,7 @@ impl Decoder {
                     let declared_size = u32::from_le_bytes([e, f, g, h]);
                     let actual_crc = self.crc.finish();
                     if declared_crc != actual_crc {
-                        return Err(Error::malformed(
+                        return Err(Error::check(
                             "gzip",
                             format!(
                                 "CRC-32 mismatch: member declares {declared_crc:#010x}, data is {actual_crc:#010x}"
@@ -465,7 +465,7 @@ impl Decoder {
                         ));
                     }
                     if declared_size != self.member_size {
-                        return Err(Error::malformed(
+                        return Err(Error::check(
                             "gzip",
                             format!(
                                 "length mismatch: member declares {declared_size} (mod 2^32), data is {}",

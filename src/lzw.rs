@@ -203,7 +203,7 @@ impl LzwDecoder {
     /// table.
     pub fn new(order: BitOrder, minimum_width: u32) -> Result<Self> {
         if !(2..=11).contains(&minimum_width) {
-            return Err(Error::malformed(
+            return Err(Error::argument(
                 "lzw",
                 format!("minimum code width {minimum_width} is outside 2..=11"),
             ));
@@ -306,7 +306,7 @@ impl LzwDecoder {
             };
 
             if out.len() + scratch.len() > limit {
-                return Err(Error::malformed(
+                return Err(Error::limit(
                     "lzw",
                     format!("stream expands beyond the {limit} byte limit"),
                 ));
@@ -385,7 +385,7 @@ impl LzwEncoder {
     /// As [`LzwDecoder::new`].
     pub fn new(order: BitOrder, minimum_width: u32) -> Result<Self> {
         if !(2..=11).contains(&minimum_width) {
-            return Err(Error::malformed(
+            return Err(Error::argument(
                 "lzw",
                 format!("minimum code width {minimum_width} is outside 2..=11"),
             ));

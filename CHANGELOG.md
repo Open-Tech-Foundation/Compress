@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `Error`'s message names its kind: `truncated zstd data: …`, `corrupt gzip
+  data: …`, `invalid deflate setting: …` and so on; malformed data reads as
+  before. The deflate level error now names its format `deflate`, not `level`.
 - README: streaming decoders hold their window *and* a small fixed amount
   besides, not only the window as it said; the figures are in `SECURITY.md`.
 - The crates.io description and keywords name every format: the old ones
@@ -17,6 +20,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `ErrorKind` and `Error::kind()`, so a caller can act on a failure without
+  reading its message: `Malformed`, `Truncated`, `LimitExceeded`,
+  `CheckMismatch`, `Unsupported`, `Dictionary`, `InvalidArgument`, `Usage`.
+  The enum is non-exhaustive. `Error::new` builds one of any kind;
+  `Error::malformed` remains. Checked by `tests/error_kinds.rs`, including that
+  every truncation of every format's stream is `Truncated`, and by the
+  `streaming_state` fuzz target, which checks one-shot and streamed decoding
+  fail with the same kind.
 - `SECURITY.md`: how to report a vulnerability, and the security model: what
   each decoder guarantees and holds between calls, what is left to the caller
   (input size, time, the limit), integrity per format, and what testing does

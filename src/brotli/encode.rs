@@ -37,7 +37,7 @@ impl Quality {
     /// Returns [`Error`] for a value above 11.
     pub fn new(quality: u8) -> Result<Self> {
         if quality > 11 {
-            return Err(Error::malformed(
+            return Err(Error::argument(
                 "brotli",
                 format!("quality {quality} is outside 0..=11"),
             ));
@@ -129,7 +129,7 @@ impl Encoder {
     /// Returns [`Error`] for a window outside 10..=24.
     pub fn new(options: &Options) -> Result<Self> {
         if !(10..=24).contains(&options.window_bits) {
-            return Err(Error::malformed(
+            return Err(Error::argument(
                 "brotli",
                 format!("window of {} bits is outside 10..=24", options.window_bits),
             ));
@@ -189,7 +189,7 @@ impl Encoder {
 
     fn run(&mut self, operation: BrotliEncoderOperation, data: &[u8]) -> Result<Vec<u8>> {
         if self.finished {
-            return Err(Error::malformed(
+            return Err(Error::usage(
                 "brotli",
                 "the stream has already been finished",
             ));
@@ -214,7 +214,7 @@ impl Encoder {
                 &mut |_, _, _, _| (),
             );
             if !ok {
-                return Err(Error::malformed("brotli", "the encoder failed"));
+                return Err(Error::argument("brotli", "the encoder failed"));
             }
             out.extend_from_slice(buffer.get(..output_offset).unwrap_or(&[]));
             let done = match operation {
