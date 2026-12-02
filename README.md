@@ -78,21 +78,24 @@ streaming, and `no_std`.
 ### Speed today
 
 `lcet10.txt` (426 KB of text), one thread, i7-8700K. Size, then MB/s
-compressing and decompressing. The full table is in
+compressing and decompressing; every decoder in a row decodes the same
+stream. The full tables, across four inputs, are in
 [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
-| Format | Setting | **Compress** | Reference |
+| Format | **otf-compress** (safe Rust) | C reference | Other Rust |
 | --- | --- | --- | --- |
-| Zstandard | level 3 | 145,814 B · 61 / 277 MB/s | libzstd: 141,024 B · 183 / 1,021 MB/s |
-| Zstandard | level 19 | 129,721 B · 7 / 328 MB/s | libzstd: 121,336 B · 4 / 1,064 MB/s |
-| zlib | level 6 | 144,716 B · 16 / 216 MB/s | zlib: 144,904 B · 26 / 300 MB/s |
-| LZW (TIFF) | — | 218,261 B · 106 / 124 MB/s | `weezl`: 218,379 B · 63 / 176 MB/s |
-| Brotli | quality 5 | 133,997 B · 31 / 491 MB/s | Dropbox `brotli`: identical, as it is the same codec |
+| Zstandard, level 3 | 145,814 B · 57 / 286 | libzstd: 141,024 B · 184 / 1,069 | `ruzstd`: decode only · — / 214 |
+| zlib, level 6 | 144,716 B · 17 / 219 | zlib: 144,904 B · 27 / 304 | `miniz_oxide`: 144,914 B · 26 / 374; `zlib-rs`¹: 145,651 B · 60 / 712 |
+| Brotli, quality 5 | 133,997 B · 32 / 491 | Google: 133,991 B · 39 / 483 | Dropbox (which ours wraps): same as ours |
+| LZW (TIFF) | 218,261 B · 107 / 124 | — | `weezl`: 218,379 B · 65 / 182 |
 
-Sizes are within a few percent of the references, and deflate's match
-zlib's. Speed is where the gap is: libzstd decodes 3–6× faster than our
-Zstandard and zlib encodes about twice as fast as our deflate. Those are the
-next things to improve.
+¹ `zlib-rs` uses `unsafe` and SIMD, which this crate forbids.
+
+Sizes are within a few percent of the references. Among pure-Rust crates,
+our Zstandard decodes fastest and is the only one that encodes above level 1.
+Speed is where the gap is: libzstd decodes 3–5× faster than ours, and the
+safe-Rust `miniz_oxide` decodes deflate about 2× faster, which shows ours can
+improve without `unsafe`. Those are the next things to work on.
 
 ## Install
 

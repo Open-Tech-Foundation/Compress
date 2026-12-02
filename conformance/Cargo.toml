@@ -17,6 +17,14 @@ weezl = "0.1"
 # quality and window (the `brotli` CLI is used too, from `tests/`, when it is
 # installed). Its decoder lets the large-window test prove a stream is valid.
 brotli = "9.1"
+# Pure-Rust comparisons for the benchmarks: flate2's default backend, a Rust
+# port of zlib, and the main pure-Rust Zstandard crate.
+miniz_oxide = "0.9"
+zlib-rs = "0.6"
+ruzstd = "0.9"
+# Bindings to Google's C Brotli, compiled from source: the C reference the
+# benchmarks set beside Dropbox's Rust port.
+brotlic = "0.8"
 # Bindings to Meta's C libzstd, the reference implementation.
 zstd = { version = "0.13", features = ["zdict_builder"] }
 

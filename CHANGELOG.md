@@ -20,6 +20,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Benchmarks set every format beside the C reference and the leading
+  pure-Rust crates (`miniz_oxide`, `zlib-rs`, `ruzstd`, Google's C Brotli via
+  `brotlic`), each labelled C, safe Rust, or Rust using `unsafe`/SIMD, and
+  every decoder now decodes the same stream for a fair comparison.
 - `ErrorKind` and `Error::kind()`, so a caller can act on a failure without
   reading its message: `Malformed`, `Truncated`, `LimitExceeded`,
   `CheckMismatch`, `Unsupported`, `Dictionary`, `InvalidArgument`, `Usage`.
