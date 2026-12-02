@@ -20,7 +20,7 @@ use std::io::Write;
 use std::process::{Command, Stdio};
 
 use common::{missing, noise};
-use otf_compress::snappy;
+use otf_compress::{Crc32, snappy};
 
 /// Python that loads libsnappy and runs `mode` over length-prefixed records
 /// on stdin: `c` compresses each, `d` decompresses each, writing a status
@@ -156,15 +156,14 @@ fn libsnappy_decodes_ours() {
 /// find different matches, equally valid, and we follow the current one.
 const BYTES_SINCE: (u32, u32) = (1, 2);
 
-/// The loaded libsnappy's version, from its file name; `None` if Python or
-/// libsnappy is missing, or the name carries no version.
-fn libsnappy_version() -> Option<(u32, u32)> {
+/// The file the loaded libsnappy came from, whose name carries its version;
+/// `None` if Python or libsnappy is missing.
+fn libsnappy_path() -> Option<String> {
     let out = Command::new("python3")
         .args(["-I", "-c", SCRIPT, "v"])
         .output()
         .ok()?;
-    let path = String::from_utf8(out.stdout).ok()?;
-    parse_version(&path)
+    String::from_utf8(out.stdout).ok().filter(|p| !p.is_empty())
 }
 
 /// `(major, minor)` from a path ending `libsnappy.so.MAJOR.MINOR[.PATCH]`.
@@ -197,7 +196,8 @@ fn we_decode_libsnappy_and_encode_byte_for_byte_as_it_does() {
     let Some(theirs) = libsnappy("c", &samples) else {
         return;
     };
-    let version = libsnappy_version();
+    let path = libsnappy_path();
+    let version = path.as_deref().and_then(parse_version);
     let strict = std::env::var_os("OTF_REQUIRE_LIBSNAPPY_BYTES").is_some();
     // An unknown version is compared: a current library is the likelier.
     let bytes = version.is_none_or(|v| v >= BYTES_SINCE);
@@ -221,10 +221,22 @@ fn we_decode_libsnappy_and_encode_byte_for_byte_as_it_does() {
         if !bytes {
             continue;
         }
+        let ours = snappy::compress(data).unwrap();
+        // Where and how they differ, to tell which build of libsnappy made
+        // theirs: its hash depends on the version and on the CPU features
+        // it was compiled for.
+        let first = ours.iter().zip(&theirs).position(|(a, b)| a != b);
         assert!(
-            snappy::compress(data).unwrap() == theirs,
-            "sample {i} ({} bytes): our encoding differs from libsnappy's",
-            data.len()
+            ours == theirs,
+            "sample {i} ({} bytes): our encoding differs from libsnappy's ({}) \
+             from byte {first:?}: ours {} bytes, CRC-32 {:08x}; theirs {} bytes, \
+             CRC-32 {:08x}",
+            data.len(),
+            path.as_deref().unwrap_or("unknown file"),
+            ours.len(),
+            Crc32::of(&ours),
+            theirs.len(),
+            Crc32::of(&theirs),
         );
     }
 }

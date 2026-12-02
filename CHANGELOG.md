@@ -9,13 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- The libsnappy test failed on Ubuntu 24.04, whose libsnappy is 1.1.10:
-  libsnappy 1.2 doubled its encoder's hash table (`kMaxHashTableBits` 14 to
-  15), so 1.1 finds different, equally valid matches. Our encoder follows
-  1.2. Against an older libsnappy the test now checks decoding both ways
-  only; a new task, `tsr test:snappy-bytes`, run in CI on Debian 13
-  (libsnappy 1.2.2), keeps the byte-for-byte comparison and fails if the
-  libsnappy it finds is older.
+- The libsnappy test compared bytes against any libsnappy, but 1.2 doubled
+  its encoder's hash table (`kMaxHashTableBits` 14 to 15), so 1.1 finds
+  different, equally valid matches; our encoder follows 1.2. Against an
+  older libsnappy the test now checks decoding both ways only. A new task,
+  `tsr test:snappy-bytes`, run in CI on Debian 13 (libsnappy 1.2.2), keeps
+  the byte-for-byte comparison and fails if the libsnappy it finds is older.
+  When bytes differ, the test now names the libsnappy file it loaded and
+  gives both outputs' sizes and CRC-32s, to tell which build made theirs.
 - The `lz4`-tool test piped its input to `lz4 --content-size FILE`, which
   reads the file and not stdin, so the write failed with a broken pipe; it
   now sends nothing on stdin when the tool reads a file.
