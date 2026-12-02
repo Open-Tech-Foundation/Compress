@@ -19,7 +19,7 @@ use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use otf_compress::{LzwDecoder, LzwEncoder, brotli, deflate::Level, snappy, zlib, zstd};
+use otf_compress::{LzwDecoder, LzwEncoder, brotli, deflate::Level, lz4, snappy, zlib, zstd};
 
 fn median(mut f: impl FnMut()) -> Duration {
     let mut runs = Vec::new();
@@ -338,6 +338,54 @@ fn main() {
             },
         ];
         compare(name, data, "—", 0, &contenders);
+    }
+
+    header(
+        "LZ4 (block)",
+        "Decoders decode our block. At level 1 it is byte for byte liblz4's \
+         `LZ4_compress_default`; higher levels are liblz4's high compression \
+         against our hash-chain search. liblz4 is the C reference (1.10, through \
+         the `lz4` crate); `lz4_flex` is the main Rust implementation, in its \
+         default safe mode, which has one level.",
+    );
+    for (name, data) in &inputs {
+        let n = data.len();
+        for level in [1_u8, 9, 12] {
+            let ours = lz4::Level::new(level).unwrap();
+            let mode = if level == 1 {
+                None
+            } else {
+                Some(::lz4::block::CompressionMode::HIGHCOMPRESSION(i32::from(
+                    level,
+                )))
+            };
+            let size = i32::try_from(n).unwrap();
+            let mut contenders = vec![
+                Contender {
+                    name: "otf-compress",
+                    kind: "safe Rust",
+                    encode: Some(Box::new(move || lz4::compress(data, ours).unwrap())),
+                    decode: Box::new(move |p| lz4::decompress(p, n).unwrap()),
+                },
+                Contender {
+                    name: "liblz4",
+                    kind: "C",
+                    encode: Some(Box::new(move || {
+                        ::lz4::block::compress(data, mode, false).unwrap()
+                    })),
+                    decode: Box::new(move |p| ::lz4::block::decompress(p, Some(size)).unwrap()),
+                },
+            ];
+            if level == 1 {
+                contenders.push(Contender {
+                    name: "lz4_flex",
+                    kind: "safe Rust",
+                    encode: Some(Box::new(|| lz4_flex::block::compress(data))),
+                    decode: Box::new(move |p| lz4_flex::block::decompress(p, n).unwrap()),
+                });
+            }
+            compare(name, data, &format!("level {level}"), 0, &contenders);
+        }
     }
 
     header(

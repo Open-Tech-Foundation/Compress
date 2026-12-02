@@ -1,8 +1,10 @@
-//! The checksums the formats carry: CRC-32, CRC-32C, Adler-32 and XXH64.
+//! The checksums the formats carry: CRC-32, CRC-32C, Adler-32, XXH32 and
+//! XXH64.
 //!
 //! PNG and gzip put a CRC-32 on their data (PNG spec §5.5, RFC 1952), zlib an
 //! Adler-32 (RFC 1950 §2.2), Zstandard the low 32 bits of an XXH64
-//! (RFC 8878 §3.1.1), and Snappy's framing format a masked CRC-32C. All are computed incrementally, so a streaming decoder
+//! (RFC 8878 §3.1.1), Snappy's framing format a masked CRC-32C, and LZ4's
+//! frame format XXH32s. All are computed incrementally, so a streaming decoder
 //! verifies as bytes arrive rather than buffering to check afterwards.
 
 /// The CRC-32 lookup table, built at compile time.
@@ -187,6 +189,134 @@ impl Default for Adler32 {
     }
 }
 
+/// XXH32's five primes.
+const Q1: u32 = 0x9E37_79B1;
+const Q2: u32 = 0x85EB_CA77;
+const Q3: u32 = 0xC2B2_AE3D;
+const Q4: u32 = 0x27D4_EB2F;
+const Q5: u32 = 0x1656_67B1;
+
+/// XXH32, the 32-bit xxHash (as its reference specification defines it),
+/// which LZ4's frame format uses for its header, block and content checks.
+#[derive(Debug, Clone)]
+pub struct Xxh32 {
+    seed: u32,
+    lanes: [u32; 4],
+    /// Bytes not yet making a full 16-byte stripe.
+    buffer: [u8; 16],
+    buffered: usize,
+    total: u64,
+}
+
+impl Xxh32 {
+    /// A hasher with `seed` (LZ4 uses 0).
+    #[must_use]
+    pub const fn new(seed: u32) -> Self {
+        Self {
+            seed,
+            lanes: [
+                seed.wrapping_add(Q1).wrapping_add(Q2),
+                seed.wrapping_add(Q2),
+                seed,
+                seed.wrapping_sub(Q1),
+            ],
+            buffer: [0; 16],
+            buffered: 0,
+            total: 0,
+        }
+    }
+
+    const fn round(acc: u32, input: u32) -> u32 {
+        acc.wrapping_add(input.wrapping_mul(Q2))
+            .rotate_left(13)
+            .wrapping_mul(Q1)
+    }
+
+    fn stripe(&mut self, stripe: &[u8]) {
+        for (lane, word) in self.lanes.iter_mut().zip(stripe.chunks_exact(4)) {
+            let mut bytes = [0; 4];
+            bytes.copy_from_slice(word);
+            *lane = Self::round(*lane, u32::from_le_bytes(bytes));
+        }
+    }
+
+    /// Add `bytes` to the hash.
+    pub fn update(&mut self, mut bytes: &[u8]) {
+        self.total = self.total.wrapping_add(bytes.len() as u64);
+        if self.buffered > 0 {
+            let n = (16 - self.buffered).min(bytes.len());
+            if let (Some(slot), Some(head)) = (
+                self.buffer.get_mut(self.buffered..self.buffered + n),
+                bytes.get(..n),
+            ) {
+                slot.copy_from_slice(head);
+            }
+            self.buffered += n;
+            bytes = bytes.get(n..).unwrap_or(&[]);
+            if self.buffered < 16 {
+                return;
+            }
+            let stripe = self.buffer;
+            self.stripe(&stripe);
+            self.buffered = 0;
+        }
+        let mut stripes = bytes.chunks_exact(16);
+        for stripe in &mut stripes {
+            self.stripe(stripe);
+        }
+        let rest = stripes.remainder();
+        if let Some(slot) = self.buffer.get_mut(..rest.len()) {
+            slot.copy_from_slice(rest);
+        }
+        self.buffered = rest.len();
+    }
+
+    /// The hash of everything added so far.
+    #[must_use]
+    pub fn finish(&self) -> u32 {
+        let [v1, v2, v3, v4] = self.lanes;
+        let mut h = if self.total >= 16 {
+            v1.rotate_left(1)
+                .wrapping_add(v2.rotate_left(7))
+                .wrapping_add(v3.rotate_left(12))
+                .wrapping_add(v4.rotate_left(18))
+        } else {
+            self.seed.wrapping_add(Q5)
+        };
+        // The length, modulo 2^32, as the reference adds it.
+        h = h.wrapping_add(self.total as u32);
+        let tail = self.buffer.get(..self.buffered).unwrap_or(&[]);
+        let mut words = tail.chunks_exact(4);
+        for word in &mut words {
+            let mut bytes = [0; 4];
+            bytes.copy_from_slice(word);
+            h = h
+                .wrapping_add(u32::from_le_bytes(bytes).wrapping_mul(Q3))
+                .rotate_left(17)
+                .wrapping_mul(Q4);
+        }
+        for &byte in words.remainder() {
+            h = h
+                .wrapping_add(u32::from(byte).wrapping_mul(Q5))
+                .rotate_left(11)
+                .wrapping_mul(Q1);
+        }
+        h ^= h >> 15;
+        h = h.wrapping_mul(Q2);
+        h ^= h >> 13;
+        h = h.wrapping_mul(Q3);
+        h ^ (h >> 16)
+    }
+
+    /// The hash of `bytes` with `seed`, in one call.
+    #[must_use]
+    pub fn of(bytes: &[u8], seed: u32) -> u32 {
+        let mut hasher = Self::new(seed);
+        hasher.update(bytes);
+        hasher.finish()
+    }
+}
+
 /// XXH64's five primes.
 const P1: u64 = 0x9E37_79B1_85EB_CA87;
 const P2: u64 = 0xC2B2_AE3D_27D4_EB4F;
@@ -354,6 +484,27 @@ mod tests {
             0xAE42_6082,
             "the IEND chunk CRC in every PNG"
         );
+    }
+
+    /// Values from the xxHash reference implementation and its documented
+    /// examples; split every way, to cover the stripe buffer.
+    #[test]
+    fn xxh32_matches_known_vectors() {
+        assert_eq!(Xxh32::of(b"", 0), 0x02CC_5D05);
+        assert_eq!(Xxh32::of(b"a", 0), 0x550D_7456);
+        assert_eq!(Xxh32::of(b"abc", 0), 0x32D1_53FF);
+        assert_eq!(
+            Xxh32::of(b"Nobody inspects the spammish repetition", 0),
+            0xE229_3B2F
+        );
+        let long: Vec<u8> = (0..1000_u32).map(|i| (i * 7) as u8).collect();
+        let once = Xxh32::of(&long, 0x1234);
+        for split in [0, 1, 3, 15, 16, 17, 33, 999] {
+            let mut h = Xxh32::new(0x1234);
+            h.update(&long[..split]);
+            h.update(&long[split..]);
+            assert_eq!(h.finish(), once, "split at {split}");
+        }
     }
 
     /// RFC 3720 §B.4's vectors, and the common check value.

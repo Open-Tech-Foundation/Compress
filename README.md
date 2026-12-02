@@ -2,7 +2,7 @@
 
 # Compress
 
-***Compression for Rust: deflate, gzip, LZW, Brotli, Zstandard, Snappy and more, built for untrusted input***
+***Compression for Rust: deflate, gzip, LZW, Brotli, Zstandard, Snappy, LZ4 and more, built for untrusted input***
 
 [crates.io](https://crates.io/crates/otf-compress) | [Docs](https://docs.rs/otf-compress) | [Benchmarks](docs/BENCHMARKS.md) | [Plan](docs/PLAN.md)
 
@@ -57,7 +57,7 @@ sink.write_all(&decoder.finish()?)?;
 | 🔒 **Safe on hostile input** | `#![forbid(unsafe_code)]`; every decoder takes an output limit; malformed or truncated input is an error, never a panic; work is linear in input plus output. Every decoder is fuzzed. What is and is not bounded is in [SECURITY.md](SECURITY.md). |
 | 🦀 **Pure Rust, `no_std`** | Builds without `std`, so it runs in embedded, wasm and kernels. No C toolchain, no system libraries. |
 | 📦 **No dependencies by default** | Everything is written here, except Brotli, which uses Dropbox's pure-Rust crates behind an opt-in feature ([P1](docs/PLAN.md#3-principles)). |
-| 🧪 **Checked against references** | Each format is cross-checked, in both directions, against zlib, GNU gzip, libtiff, Ghostscript, Google's brotli, libzstd and libsnappy. |
+| 🧪 **Checked against references** | Each format is cross-checked, in both directions, against zlib, GNU gzip, libtiff, Ghostscript, Google's brotli, libzstd, libsnappy and liblz4. |
 
 ## Compared with other crates
 
@@ -71,6 +71,7 @@ The usual way to cover these formats in Rust is one crate each:
 | Brotli | Dropbox's crates, wrapped | `brotli` (Dropbox) | The same codec, with its own API and allocator traits |
 | Zstandard | Written here | `zstd` | Bindings to Meta's C libzstd: needs a C toolchain |
 | Snappy | Written here | `snap` | Pure Rust, with `unsafe` |
+| LZ4 | Written here | `lz4_flex`, `lz4` | Pure Rust (safe by default); bindings to the C liblz4 |
 
 What Compress adds is the same shape and the same guarantees across all of
 them: an output limit on every decoder, one error type, bounded-memory
@@ -90,14 +91,15 @@ stream. The full tables, across four inputs, are in
 | Brotli, quality 5 | 133,997 B · 32 / 491 | Google: 133,991 B · 39 / 483 | Dropbox (which ours wraps): same as ours |
 | LZW (TIFF) | 218,261 B · 107 / 124 | — | `weezl`: 218,379 B · 65 / 182 |
 | Snappy | 231,733 B · 347 / 473 | — (ours is byte for byte libsnappy's) | `snap`¹: 234,661 B · 413 / 1,283 |
+| LZ4, level 1 | 233,213 B · 286 / 1,284 | liblz4: 233,213 B · 444 / 3,585 (the same bytes) | `lz4_flex`: 233,284 B · 324 / 1,967 |
 
 ¹ `zlib-rs` uses `unsafe` and SIMD, and `snap` uses `unsafe`, which this crate forbids.
 
 Sizes are within a few percent of the references. Among pure-Rust crates,
 our Zstandard decodes fastest and is the only one that encodes above level 1.
 Speed is where the gap is: libzstd decodes 3–5× faster than ours, and the
-safe-Rust `miniz_oxide` decodes deflate about 2× faster, which shows ours can
-improve without `unsafe`. Those are the next things to work on.
+safe-Rust `miniz_oxide` decodes deflate about 2× faster and `lz4_flex` LZ4
+about 1.5× faster, which shows ours can improve without `unsafe`. Those are the next things to work on.
 
 ## Install
 
@@ -114,6 +116,7 @@ Requires Rust 1.85+. Each format is a Cargo feature:
 | `lzw` | `lzw` | ✅ |
 | `packbits` | `packbits` | ✅ |
 | `runlength` | `runlength` | ✅ |
+| `lz4` | `lz4` | ✅ |
 | `snappy` | `snappy` | ✅ |
 | `zstd` | `zstd` | ✅ |
 | `brotli` | `brotli` (decoding) | — |
@@ -135,8 +138,9 @@ encoding are separate features because the encoder is much larger to build.
 | **Brotli** (RFC 7932) | Streaming; the non-standard large-window extension is refused | Qualities 0–11, windows 10–24 bits, streaming with `flush` |
 | **Zstandard** (RFC 8878) | Every block and literals type, multiple and skippable frames, checksums, raw and formatted dictionaries | Levels 1–22, one-shot or streaming, optional checksum |
 | **Snappy** | Raw; framed (`.sz`, CRC-32C checked, streaming); snappy-java's framing (Kafka) | Raw, byte-identical to libsnappy; framed, one-shot or streaming with `flush` |
+| **LZ4** | Blocks; frames (`.lz4`): every block size, linked or independent, XXH32 checked, streaming; concatenated, skippable and legacy frames | Levels 1–12, level 1 byte-identical to liblz4; frames one-shot or streaming with `flush` |
 
-Checksums are always built: `Crc32`, `Crc32c`, `Adler32` and `Xxh64`.
+Checksums are always built: `Crc32`, `Crc32c`, `Adler32`, `Xxh32` and `Xxh64`.
 
 ## The API
 
@@ -180,6 +184,7 @@ The kinds are `Malformed`, `Truncated`, `LimitExceeded`, `CheckMismatch`
 | Brotli | Google's test vectors; the `brotli` tool both ways at every quality and window |
 | Zstandard | libzstd and the `zstd` tool, both ways, at every level; long mode and trained dictionaries; the zstd repository's golden files; RFC 8878 Appendix A |
 | Snappy | libsnappy (C++), both ways, byte for byte, and on corrupted streams; `snap`, raw and framed, both ways |
+| LZ4 | liblz4, blocks and frames, both ways, level 1 byte for byte, and on corrupted blocks and frames; the `lz4` tool, both ways, every level and block size; `lz4_flex`, both ways |
 
 Where we differ from a specification, we follow the reference implementation
 and say so in the source: Zstandard Huffman codes of 12 bits are accepted, as

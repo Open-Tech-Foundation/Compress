@@ -40,7 +40,7 @@ env = { RUSTDOCFLAGS = "-D warnings" }
 # P5: every format is a feature, so every combination has to build, including
 # none of them.
 [tasks.features]
-run = "cargo clippy --all-targets --no-default-features && cargo clippy --all-targets --no-default-features --features deflate && cargo clippy --all-targets --no-default-features --features lzw && cargo clippy --all-targets --no-default-features --features gzip && cargo clippy --all-targets --no-default-features --features packbits && cargo clippy --all-targets --no-default-features --features runlength && cargo clippy --all-targets --no-default-features --features brotli && cargo clippy --all-targets --no-default-features --features brotli-encode && cargo clippy --all-targets --no-default-features --features zstd && cargo clippy --all-targets --no-default-features --features std"
+run = "cargo clippy --all-targets --no-default-features && cargo clippy --all-targets --no-default-features --features deflate && cargo clippy --all-targets --no-default-features --features lzw && cargo clippy --all-targets --no-default-features --features gzip && cargo clippy --all-targets --no-default-features --features packbits && cargo clippy --all-targets --no-default-features --features runlength && cargo clippy --all-targets --no-default-features --features brotli && cargo clippy --all-targets --no-default-features --features brotli-encode && cargo clippy --all-targets --no-default-features --features zstd && cargo clippy --all-targets --no-default-features --features snappy && cargo clippy --all-targets --no-default-features --features lz4 && cargo clippy --all-targets --no-default-features --features std"
 
 # P7: the crate builds for a target with no `std` at all.
 [tasks.nostd]

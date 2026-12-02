@@ -11,7 +11,13 @@ use otf_compress_conformance::corpus;
 fn inputs() -> Vec<(String, Vec<u8>)> {
     let mut inputs = corpus();
     let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("vectors/brotli");
-    for name in ["alice29.txt", "asyoulik.txt", "lcet10.txt", "plrabn12.txt", "mapsdatazrh"] {
+    for name in [
+        "alice29.txt",
+        "asyoulik.txt",
+        "lcet10.txt",
+        "plrabn12.txt",
+        "mapsdatazrh",
+    ] {
         if let Ok(data) = std::fs::read(dir.join(name)) {
             inputs.push((name.to_string(), data));
         }
@@ -33,7 +39,10 @@ fn we_decode_snap_raw_streams() {
     for (name, data) in inputs() {
         let theirs = snap::raw::Encoder::new().compress_vec(&data).unwrap();
         assert_eq!(snappy::decompressed_len(&theirs).unwrap(), data.len());
-        assert!(snappy::decompress(&theirs, data.len()).unwrap() == data, "{name}");
+        assert!(
+            snappy::decompress(&theirs, data.len()).unwrap() == data,
+            "{name}"
+        );
     }
 }
 
@@ -55,7 +64,10 @@ fn we_decode_snap_framed_streams_in_any_chunking() {
         let mut writer = snap::write::FrameEncoder::new(Vec::new());
         writer.write_all(&data).unwrap();
         let theirs = writer.into_inner().unwrap();
-        assert!(frame::decompress(&theirs, data.len()).unwrap() == data, "{name}");
+        assert!(
+            frame::decompress(&theirs, data.len()).unwrap() == data,
+            "{name}"
+        );
         for size in [1, 7, 4096, 100_000] {
             let mut decoder = frame::Decoder::new(data.len());
             let mut out = Vec::new();

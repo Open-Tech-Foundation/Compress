@@ -15,7 +15,9 @@ because the kinds are not alike:
   explicit SIMD, the techniques this crate rules out for safety.
 
 For a fair comparison of decoders, every decoder in a row decodes **the same
-stream**: the C reference's output (the Rust reference's for LZW). Size and
+stream**: the C reference's output (the Rust reference's for LZW; ours for
+Snappy and LZ4, which at LZ4's level 1 and for Snappy is the C reference's
+byte for byte). Size and
 encoding speed are each encoder's own. Speeds are uncompressed MB/s, median
 of repeated runs. Regenerate with `tsr bench` (after
 `conformance/fetch-vectors.sh`), which prints the result tables.
@@ -30,6 +32,9 @@ of repeated runs. Regenerate with `tsr bench` (after
 | `ruzstd` | 0.9.1 | Rust, some `unsafe` |
 | Dropbox `brotli` | 9.1.3 (which ours wraps) | safe Rust in the build used |
 | `weezl` | 0.1.12 | safe Rust |
+| `snap` | 1.1.2 | Rust, `unsafe` |
+| liblz4 | 1.10.0, via `lz4` 1.28.1, `lz4-sys` 1.11.1 | C |
+| `lz4_flex` | 0.11.7, default (safe) features | safe Rust |
 
 Inputs are classic corpus files shipped with Google's Brotli test vectors:
 three texts and a binary map tile.
@@ -49,6 +54,9 @@ speed, below 1 is better for size.
 | Brotli | Google Brotli (C) | 1.00 | 0.60–1.00 | 0.97–1.11 |
 | Brotli | Dropbox `brotli` (safe Rust) | 1.00 | 0.97–1.00 | 0.99–1.04 |
 | LZW | `weezl` (safe Rust) | 1.00 | **1.47–1.70** | 0.67–0.69 |
+| Snappy | `snap` (Rust, `unsafe`) | 0.99 | 0.79–0.85 | 0.37–0.47 |
+| LZ4 | liblz4 (C) | 1.00 at level 1; 1.00–1.03 at 9 and 12 | 0.47–0.64 at 1; 0.64–0.75 at 9; 1.07–1.14 at 12 | 0.26–0.53 |
+| LZ4 | `lz4_flex` (safe Rust) | 1.00 at level 1 | 0.70–0.88 | 0.63–0.92 |
 
 - **Zstandard** (written here): sizes within −3% to +7% of libzstd. Among the
   Rust implementations ours decodes fastest, 17–34% faster than `ruzstd`, and
@@ -66,10 +74,18 @@ speed, below 1 is better for size.
   quality 5, and level with it at 11.
 - **LZW**: within 0.2% of `weezl`'s size, encoding 1.5–1.7× faster, decoding
   at about 0.7× its speed.
+- **Snappy** (written here): byte for byte libsnappy's output, about 1%
+  smaller than `snap`'s; `snap` decodes 2–2.7× faster, with `unsafe`.
+- **LZ4** (written here): level 1 is byte for byte liblz4's. At levels 9 and
+  12 ours is 0–3% larger than liblz4's high compression, whose level 12 is
+  an optimal parser where ours searches hash chains more deeply. liblz4
+  decodes 2–4× faster and `lz4_flex`, also safe Rust, 1.1–1.6× faster: the
+  decoder copies short runs in fixed 16-byte moves already, and closing the
+  rest is for the optimization pass.
 
 How the remaining gaps could close, in safe Rust, is in the discussion of the
 next optimization pass: Zstandard's sequence execution and Huffman decoding,
-and an inflate fast path.
+an inflate fast path, and Snappy and LZ4 decoding.
 
 ## Results
 
@@ -228,6 +244,41 @@ Decoders decode our stream, which is byte for byte libsnappy's (C++), as `tests/
 | plrabn12.txt (481 KB) | — | snap | Rust, `unsafe` | 319267 | 336 | 1055 |
 | mapsdatazrh (285 KB) | — | **otf-compress** | safe Rust | 224966 | 981 | 2019 |
 | mapsdatazrh (285 KB) | — | snap | Rust, `unsafe` | 226506 | 1239 | 4253 |
+
+### LZ4 (block)
+
+Decoders decode our block. At level 1 it is byte for byte liblz4's `LZ4_compress_default`; higher levels are liblz4's high compression against our hash-chain search. liblz4 is the C reference (1.10, through the `lz4` crate); `lz4_flex` is the main Rust implementation, in its default safe mode, which has one level.
+
+| Input | Setting | Implementation | Kind | Size | Encode MB/s | Decode MB/s |
+|---|---|---|---|---|---|---|
+| alice29.txt (152 KB) | level 1 | **otf-compress** | safe Rust | 88699 | 279 | 1261 |
+| alice29.txt (152 KB) | level 1 | liblz4 | C | 88699 | 441 | 3623 |
+| alice29.txt (152 KB) | level 1 | lz4_flex | safe Rust | 88687 | 316 | 1958 |
+| alice29.txt (152 KB) | level 9 | **otf-compress** | safe Rust | 64682 | 18 | 1116 |
+| alice29.txt (152 KB) | level 9 | liblz4 | C | 63673 | 28 | 3296 |
+| alice29.txt (152 KB) | level 12 | **otf-compress** | safe Rust | 64636 | 16 | 1117 |
+| alice29.txt (152 KB) | level 12 | liblz4 | C | 62953 | 14 | 3297 |
+| lcet10.txt (426 KB) | level 1 | **otf-compress** | safe Rust | 233213 | 286 | 1284 |
+| lcet10.txt (426 KB) | level 1 | liblz4 | C | 233213 | 444 | 3585 |
+| lcet10.txt (426 KB) | level 1 | lz4_flex | safe Rust | 233284 | 324 | 1967 |
+| lcet10.txt (426 KB) | level 9 | **otf-compress** | safe Rust | 168657 | 19 | 1133 |
+| lcet10.txt (426 KB) | level 9 | liblz4 | C | 165788 | 29 | 3429 |
+| lcet10.txt (426 KB) | level 12 | **otf-compress** | safe Rust | 168507 | 16 | 1163 |
+| lcet10.txt (426 KB) | level 12 | liblz4 | C | 164123 | 15 | 3429 |
+| plrabn12.txt (481 KB) | level 1 | **otf-compress** | safe Rust | 325589 | 246 | 1256 |
+| plrabn12.txt (481 KB) | level 1 | liblz4 | C | 325589 | 423 | 3519 |
+| plrabn12.txt (481 KB) | level 1 | lz4_flex | safe Rust | 325565 | 299 | 1982 |
+| plrabn12.txt (481 KB) | level 9 | **otf-compress** | safe Rust | 230882 | 15 | 974 |
+| plrabn12.txt (481 KB) | level 9 | liblz4 | C | 227457 | 20 | 3066 |
+| plrabn12.txt (481 KB) | level 12 | **otf-compress** | safe Rust | 230703 | 14 | 788 |
+| plrabn12.txt (481 KB) | level 12 | liblz4 | C | 224655 | 13 | 3068 |
+| mapsdatazrh (285 KB) | level 1 | **otf-compress** | safe Rust | 205715 | 408 | 2901 |
+| mapsdatazrh (285 KB) | level 1 | liblz4 | C | 205715 | 859 | 5516 |
+| mapsdatazrh (285 KB) | level 1 | lz4_flex | safe Rust | 206608 | 585 | 3140 |
+| mapsdatazrh (285 KB) | level 9 | **otf-compress** | safe Rust | 181972 | 35 | 2577 |
+| mapsdatazrh (285 KB) | level 9 | liblz4 | C | 181636 | 54 | 5336 |
+| mapsdatazrh (285 KB) | level 12 | **otf-compress** | safe Rust | 181946 | 34 | 2571 |
+| mapsdatazrh (285 KB) | level 12 | liblz4 | C | 181504 | 30 | 5443 |
 
 ### LZW (TIFF dialect)
 

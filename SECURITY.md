@@ -26,7 +26,9 @@ panic, but they take no limits: their time follows their input and level, and
 so does the memory of the one-shot `compress` functions. The streaming
 deflate, zlib and gzip encoders hold a fixed amount whatever the input:
 under 1 MiB besides the output each call returns (`memory_is_bounded` in
-`src/deflate/stream.rs`).
+`src/deflate/stream.rs`). The streaming LZ4 frame encoder holds one block
+of input (the frame's block size, 4 MiB by default), up to 128 KiB of
+history for linked blocks, and 256 KiB of tables at levels 3–12.
 
 ### What every decoder guarantees
 
@@ -53,7 +55,8 @@ output each call returns, which is yours.
 | Zstandard | The frame's window, **capped by your output limit**, plus three blocks (384 KiB) of history; one block (128 KiB) of input; Huffman and FSE tables (a few KiB); the dictionary you supplied | `streaming_memory_is_bounded` in `src/zstd/mod.rs` |
 | Brotli | The stream's window: **up to 16 MiB, set by the stream, not by your output limit**; Dropbox's decoder tables; a 64 KiB output buffer. The non-standard large-window extension, which could demand 1 GiB, is refused. | `large_window_streams_are_refused` in `conformance/tests/brotli.rs` |
 | Snappy, framed | One chunk: at most 384 KiB of compressed input, refused before it is buffered if longer; padding and skippable chunks are skipped, not held | Unit tests in `src/snappy/frame.rs` |
-| LZW, PackBits, RunLength, raw Snappy, snappy-java's framing | No streaming decoder: one call takes the whole input and returns the whole output (at most the limit). LZW's string table is fixed at 4096 entries. | Unit tests in each module |
+| LZ4, framed | One block as stored, at most the frame's block size (4 MiB at most; a legacy block, just over 8 MiB) and refused before it is buffered if larger; that block decoded, beside 64 KiB of history; skippable frames are skipped, not held | Unit tests in `src/lz4/frame.rs` |
+| LZW, PackBits, RunLength, raw Snappy, snappy-java's framing, LZ4 blocks | No streaming decoder: one call takes the whole input and returns the whole output (at most the limit). LZW's string table is fixed at 4096 entries. | Unit tests in each module |
 
 The one-shot functions (`decompress`) hold the whole input you pass and return
 the whole output, at most the limit.
@@ -79,9 +82,10 @@ the whole output, at most the limit.
 
 A decoder verifies every check its format carries: zlib's Adler-32; gzip's
 CRC-32, length and optional header CRC; Zstandard's optional content checksum
-and declared content size; framed Snappy's CRC-32C per chunk. **Raw deflate,
-Brotli, LZW, PackBits, RunLength, raw Snappy and snappy-java's framing carry
-no checksum**, so a corrupted stream can decode, without error, to the
+and declared content size; framed Snappy's CRC-32C per chunk; LZ4 frames'
+header checksum, optional block and content checksums (XXH32) and declared
+content size. **Raw deflate, Brotli, LZW, PackBits, RunLength, raw Snappy,
+snappy-java's framing, LZ4 blocks and LZ4's legacy format carry no checksum**, so a corrupted stream can decode, without error, to the
 wrong bytes. If you need integrity for those, check it at another layer.
 
 ### What testing establishes, and what it does not
@@ -89,7 +93,7 @@ wrong bytes. If you need integrity for those, check it at another layer.
 - **Conformance** (`tests/`, `conformance/`) checks each format against its
   reference implementation in both directions: zlib, GNU gzip, libtiff,
   Ghostscript, Google's Brotli test vectors and tool, libzstd and its golden
-  files, libsnappy. Passing means we read and write what they do on those inputs.
+  files, libsnappy, liblz4 and the `lz4` tool. Passing means we read and write what they do on those inputs.
 - **Fuzzing** (`fuzz/`, run in CI) has found no panic, limit breach or
   streaming disagreement in the time it has run. `cargo fuzz` builds with
   overflow checks and debug assertions on, so arithmetic overflow counts as a

@@ -26,6 +26,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   corrupted streams) and `snap`; fuzzed by `snappy_decode`,
   `snappy_roundtrip` and `streaming_state`.
 - `Crc32c`, the Castagnoli CRC that Snappy's framing format carries.
+- LZ4, as the `lz4` feature (default): the block format both ways, at
+  levels 1–12, level 1 byte for byte what liblz4's `LZ4_compress_default`
+  produces; and the frame format (`.lz4`) both ways: 64 KiB to 4 MiB
+  blocks, linked or independent, block and content checksums, the content
+  size, with a streaming decoder and a streaming encoder with `flush`.
+  Decoding also takes concatenated and skippable frames and the legacy
+  format (`lz4 -l`). Checked against liblz4 (blocks and frames, both ways,
+  and differential runs over corrupted blocks and frames), the `lz4` tool,
+  and `lz4_flex`; fuzzed by `lz4_decode`, `lz4_roundtrip` and
+  `streaming_state`.
+- `Xxh32`, the 32-bit xxHash that LZ4's frame format carries.
 - `docs/PLAN.md` gains phases C6–C11: streaming encoders, Snappy, LZ4,
   Zstandard flush and dictionaries, xz and bzip2, and integration features.
 

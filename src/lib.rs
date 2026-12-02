@@ -17,12 +17,13 @@
 //! | `brotli`, `brotli-encode` *(not default)* | [`brotli`] | Brotli (RFC 7932), via Dropbox's crates |
 //! | `deflate` | [`deflate`](mod@deflate), [`zlib`] | Deflate (RFC 1951) and zlib (RFC 1950) |
 //! | `gzip` | [`gzip`] | gzip (RFC 1952), multi-member |
+//! | `lz4` | [`lz4`] | LZ4: blocks, and frames as the `lz4` tool writes |
 //! | `lzw` | [`lzw`] | LZW in the GIF, TIFF and PDF dialects |
 //! | `packbits` | [`packbits`] | PackBits (TIFF, Apple) |
 //! | `runlength` | [`runlength`] | PDF `RunLengthDecode` |
 //! | `snappy` | [`snappy`] | Snappy: raw, framed, and snappy-java's framing |
 //! | `zstd` | [`zstd`] | Zstandard (RFC 8878), with dictionaries |
-//! | *(always)* | | [`Crc32`], [`Crc32c`], [`Adler32`], [`Xxh64`] |
+//! | *(always)* | | [`Crc32`], [`Crc32c`], [`Adler32`], [`Xxh32`], [`Xxh64`] |
 //!
 //! The names the crate had when it was `otf-pixels-compress`
 //! ([`zlib_compress`], [`Inflater`], [`LzwDecoder`], …) remain at the root.
@@ -73,10 +74,13 @@ mod huffman_lengths;
 #[cfg(any(
     feature = "deflate",
     feature = "brotli",
+    feature = "lz4",
     feature = "snappy",
     feature = "zstd"
 ))]
 mod lifecycle;
+#[cfg(feature = "lz4")]
+pub mod lz4;
 #[cfg(feature = "lzw")]
 pub mod lzw;
 #[cfg(feature = "packbits")]
@@ -92,7 +96,7 @@ pub mod zlib;
 #[cfg(feature = "zstd")]
 pub mod zstd;
 
-pub use checksum::{Adler32, Crc32, Crc32c, Xxh64};
+pub use checksum::{Adler32, Crc32, Crc32c, Xxh32, Xxh64};
 // The names `otf-pixels-compress` used, kept working (C0).
 #[cfg(feature = "deflate")]
 pub use deflate::Level;

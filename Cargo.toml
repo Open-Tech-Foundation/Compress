@@ -25,7 +25,7 @@ brotli = { version = "9.1", default-features = false, optional = true }
 
 # P5: one feature per format. Checksums are always built.
 [features]
-default = ["deflate", "gzip", "lzw", "packbits", "runlength", "snappy", "zstd"]
+default = ["deflate", "gzip", "lz4", "lzw", "packbits", "runlength", "snappy", "zstd"]
 # Deflate (RFC 1951) and zlib (RFC 1950), both directions.
 deflate = []
 # Brotli decoding (RFC 7932), through Dropbox's crate. Not default: it is
@@ -36,6 +36,8 @@ brotli = ["dep:brotli-decompressor"]
 brotli-encode = ["brotli", "dep:brotli"]
 # gzip (RFC 1952), multi-member, both directions.
 gzip = ["deflate"]
+# LZ4: the block format and the frame format, both directions.
+lz4 = []
 # LZW in the GIF, TIFF and PDF dialects, both directions.
 lzw = []
 # PackBits (TIFF, Apple), both directions.

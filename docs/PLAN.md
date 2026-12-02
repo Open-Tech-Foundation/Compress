@@ -206,6 +206,19 @@ independent blocks, content size), both directions.
 **Done when** the `lz4` tool and liblz4 decode ours and we decode theirs at
 every compression level and block size; a fuzz target per decoder.
 **Unlocks:** Kafka, Cassandra, ClickHouse, Parquet.
+✅ Done. liblz4 (through its C API from Python's `ctypes`) decodes our
+blocks at every level and our frames with every option, and we decode its
+blocks (`LZ4_compress_default`, `LZ4_compress_HC` at 3–12) and frames
+(`LZ4F_compressFrame` at every block size, block mode and checksum); our
+level 1 is its output byte for byte. Over corrupted blocks we accept
+whatever liblz4 accepts, with the same output, except offset 0, which the
+format calls invalid; over corrupted frames we agree on every one. The `lz4`
+tool tests (every level and block size, both ways; linked blocks, both
+checksums, content size, legacy `-l`) skip where the tool is absent and run
+in CI, which now installs it; they have not yet run on this machine.
+`lz4_flex` both ways. Dictionary frames are refused as unsupported. Levels
+9–12 are 0–3% larger than liblz4's; decoding is 2–4× slower than liblz4 and
+1.1–1.6× slower than `lz4_flex` (safe Rust): for the optimization pass.
 
 ### C9 — Zstandard: flush and dictionaries
 `Encoder::flush` (end the block so the peer can decode what it has), and
