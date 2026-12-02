@@ -54,9 +54,13 @@ fn we_decode_brotli_at_every_quality_and_window() {
         for quality in 0..=11 {
             for window in 10..=24 {
                 let args = [
+                    // The `brotli` tool takes a flag's value as its own
+                    // argument: `-q 0`, not `-q0`.
                     "-c".to_string(),
-                    format!("-q{quality}"),
-                    format!("-w{window}"),
+                    "-q".to_string(),
+                    quality.to_string(),
+                    "-w".to_string(),
+                    window.to_string(),
                 ];
                 let Some(theirs) = brotli_tool(&args, &data) else {
                     return;
