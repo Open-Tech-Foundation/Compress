@@ -23,7 +23,7 @@
 //! | `runlength` | [`runlength`] | PDF `RunLengthDecode` |
 //! | `snappy` | [`snappy`] | Snappy: raw, framed, and snappy-java's framing |
 //! | `zstd` | [`zstd`] | Zstandard (RFC 8878), with dictionaries |
-//! | *(always)* | | [`Crc32`], [`Crc32c`], [`Adler32`], [`Xxh32`], [`Xxh64`] |
+//! | *(always)* | | [`Crc32`], [`Crc32c`], [`Adler32`], [`Xxh32`], [`Xxh64`], [`Xxh3`] |
 //!
 //! The names the crate had when it was `otf-pixels-compress`
 //! ([`zlib_compress`], [`Inflater`], [`LzwDecoder`], …) remain at the root.
@@ -96,7 +96,7 @@ pub mod zlib;
 #[cfg(feature = "zstd")]
 pub mod zstd;
 
-pub use checksum::{Adler32, Crc32, Crc32c, Xxh32, Xxh64};
+pub use checksum::{Adler32, Crc32, Crc32c, Xxh3, Xxh32, Xxh64};
 // The names `otf-pixels-compress` used, kept working (C0).
 #[cfg(feature = "deflate")]
 pub use deflate::Level;

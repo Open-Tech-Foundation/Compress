@@ -140,7 +140,9 @@ encoding are separate features because the encoder is much larger to build.
 | **Snappy** | Raw; framed (`.sz`, CRC-32C checked, streaming); snappy-java's framing (Kafka) | Raw, byte-identical to libsnappy; framed, one-shot or streaming with `flush` |
 | **LZ4** | Blocks; frames (`.lz4`): every block size, linked or independent, XXH32 checked, streaming; concatenated, skippable and legacy frames | Levels 1–12, level 1 byte-identical to liblz4; frames one-shot or streaming with `flush` |
 
-Checksums are always built: `Crc32`, `Crc32c`, `Adler32`, `Xxh32` and `Xxh64`.
+Checksums are always built, and public for any use: `Crc32` and `Crc32c`
+(3 GB/s), `Adler32`, `Xxh32`, `Xxh64` and `Xxh3` (XXH3-64, for cache keys
+and sharding), each matching its reference implementation.
 
 ## The API
 
@@ -185,6 +187,7 @@ The kinds are `Malformed`, `Truncated`, `LimitExceeded`, `CheckMismatch`
 | Zstandard | libzstd and the `zstd` tool, both ways, at every level; long mode and trained dictionaries; the zstd repository's golden files; RFC 8878 Appendix A |
 | Snappy | libsnappy (C++), both ways, byte for byte, and on corrupted streams; `snap`, raw and framed, both ways |
 | LZ4 | liblz4, blocks and frames, both ways, level 1 byte for byte, and on corrupted blocks and frames; the `lz4` tool, both ways, every level and block size; `lz4_flex`, both ways |
+| Checksums | XXH32, XXH64 and XXH3 against libxxhash, CRC-32 against zlib, at every length to 2,100 bytes and beyond, seeded and streamed; CRC-32C against its definition and RFC 3720 |
 
 Where we differ from a specification, we follow the reference implementation
 and say so in the source: Zstandard Huffman codes of 12 bits are accepted, as

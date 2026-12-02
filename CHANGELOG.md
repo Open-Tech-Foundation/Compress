@@ -37,6 +37,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and `lz4_flex`; fuzzed by `lz4_decode`, `lz4_roundtrip` and
   `streaming_state`.
 - `Xxh32`, the 32-bit xxHash that LZ4's frame format carries.
+- `Xxh3`, XXH3's 64-bit hash (`XXH3_64bits`, seeded or not, one-shot or
+  incremental), for cache keys, `ETag`s and sharding. Checked against the
+  xxHash library at every length to 2,100 bytes and beyond, as are `Xxh32`
+  and `Xxh64`.
 - `docs/PLAN.md` gains phases C6–C11: streaming encoders, Snappy, LZ4,
   Zstandard flush and dictionaries, xz and bzip2, and integration features.
 
@@ -44,6 +48,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   when the code width grows, independently of the bit order. PDF streams with
   `/EarlyChange 0` now decode, with `LzwDecoder::tiff().with_early_change(false)`;
   checked both ways against Ghostscript.
+
+### Changed
+
+- CRC-32 and CRC-32C are about 5× faster (0.56 to 3.0 GB/s), computed
+  sixteen bytes per step from tables (slicing-by-16), still safe Rust. gzip
+  and framed Snappy gain with them.
 
 ### Fixed
 
