@@ -10,12 +10,14 @@
 
 pub(crate) mod encode;
 pub(crate) mod inflate;
+mod stream;
 
 use alloc::vec::Vec;
 
 pub use encode::Level;
 pub(crate) use encode::zlib_compress;
 pub use inflate::Inflater;
+pub use stream::{Encoder, Flush};
 
 use crate::Result;
 

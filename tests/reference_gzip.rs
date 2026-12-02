@@ -184,3 +184,35 @@ fn multi_member_files_both_ways() {
         "us on mixed members"
     );
 }
+
+/// The streaming encoder's members, with sync and full flushes, decode with
+/// `gzip`; so do several of them concatenated.
+#[test]
+fn gzip_decodes_our_streamed_members() {
+    use otf_compress::gzip::{Encoder, Flush};
+    let mut all_data = Vec::new();
+    let mut all_packed = Vec::new();
+    for data in samples() {
+        for level in [0, 1, 6, 9] {
+            let mut encoder = Encoder::new(Level::new(level).unwrap());
+            let mut packed = Vec::new();
+            for (i, piece) in data.chunks(17_000).enumerate() {
+                packed.extend(encoder.push(piece).unwrap());
+                if i % 4 == 1 {
+                    packed.extend(encoder.flush(Flush::Sync).unwrap());
+                } else if i % 4 == 3 {
+                    packed.extend(encoder.flush(Flush::Full).unwrap());
+                }
+            }
+            packed.extend(encoder.finish().unwrap());
+            let Some(back) = gzip_tool(&["-dc"], &packed) else {
+                return;
+            };
+            assert!(back == data, "level {level}: gzip decoded different bytes");
+            all_data.extend_from_slice(&data);
+            all_packed.extend(packed);
+        }
+    }
+    let back = gzip_tool(&["-dc"], &all_packed).unwrap();
+    assert!(back == all_data, "concatenated members");
+}

@@ -124,8 +124,8 @@ encoding are separate features because the encoder is much larger to build.
 
 | Format | Decode | Encode |
 | --- | --- | --- |
-| **Deflate, zlib** (RFC 1951, 1950) | Streaming, Adler-32 checked | Levels 0–9; each block dynamic, fixed or stored, whichever is smallest |
-| **gzip** (RFC 1952) | Multi-member; every header field parsed and verified, header CRC included | Any header: name, comment, extra, mtime, header CRC |
+| **Deflate, zlib** (RFC 1951, 1950) | Streaming, Adler-32 checked | Levels 0–9; each block dynamic, fixed or stored, whichever is smallest; streaming with sync and full flush, and windows of 8–15 bits for WebSocket permessage-deflate |
+| **gzip** (RFC 1952) | Multi-member; every header field parsed and verified, header CRC included | Any header: name, comment, extra, mtime, header CRC; one-shot or streaming |
 | **LZW** | GIF (LSB-first), TIFF and PDF (MSB-first; PDF's `EarlyChange` 1 or 0) | Both dialects; TIFF output byte-identical to libtiff |
 | **PackBits** | TIFF and Apple | About 1% smaller than libtiff's over the test corpus |
 | **RunLength** (PDF `RunLengthDecode`) | Stops at end-of-data | Byte-identical to Ghostscript |
@@ -143,7 +143,7 @@ Every format module has the same shape:
 | `decompress(data, limit)` | Decode a whole input, refusing to produce more than `limit` bytes |
 | `Decoder::new(limit)`, `push`, `finish` | Decode incrementally with bounded memory; `finish` reports truncation |
 | `compress(data, …)` | Encode a whole input, at a level where the format has one; gzip, Brotli and Zstandard also have `compress_with` for more settings |
-| `Encoder::new(options)`, `push`, `finish` | Encode incrementally (Brotli and Zstandard) |
+| `Encoder::new(…)`, `push`, `finish` | Encode incrementally with bounded memory, every format but LZW, PackBits and RunLength; deflate, zlib, gzip and Brotli also `flush` |
 
 Errors are one type, `otf_compress::Error`, which names the format, says
 what was wrong, and has a `kind()` to act on without reading the message:

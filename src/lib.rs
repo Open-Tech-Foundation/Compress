@@ -9,7 +9,8 @@
 //! Each format is a module and a Cargo feature, all on by default except
 //! Brotli, the one with dependencies (see P1 in the plan), and each
 //! module has the same shape: `decompress(data, limit)`, a streaming
-//! `Decoder` where the format allows one, and `compress`.
+//! `Decoder` where the format allows one, `compress`, and a streaming
+//! `Encoder` for every format but LZW, PackBits and RunLength.
 //!
 //! | Feature | Module | Format |
 //! | --- | --- | --- |

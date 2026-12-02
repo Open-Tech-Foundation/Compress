@@ -82,15 +82,15 @@ impl Default for Level {
 
 /// Writes bits least-significant-first, as DEFLATE specifies.
 #[derive(Debug, Default)]
-struct BitWriter {
-    out: Vec<u8>,
+pub(super) struct BitWriter {
+    pub(super) out: Vec<u8>,
     bits: u32,
     count: u32,
 }
 
 impl BitWriter {
     /// Append `n` bits of `value`, least-significant first.
-    fn write(&mut self, value: u32, n: u32) {
+    pub(super) fn write(&mut self, value: u32, n: u32) {
         self.bits |= value << self.count;
         self.count += n;
         while self.count >= 8 {
@@ -108,7 +108,7 @@ impl BitWriter {
     }
 
     /// Pad to a byte boundary with zero bits.
-    fn align(&mut self) {
+    pub(super) fn align(&mut self) {
         if self.count > 0 {
             self.out.push((self.bits & 0xFF) as u8);
             self.bits = 0;
@@ -155,18 +155,18 @@ const DISTANCE_EXTRA: [u8; 30] = [
 ];
 
 /// The largest back-reference DEFLATE can express.
-const MAX_MATCH: usize = 258;
+pub(super) const MAX_MATCH: usize = 258;
 /// The shortest back-reference worth emitting.
-const MIN_MATCH: usize = 3;
+pub(super) const MIN_MATCH: usize = 3;
 /// The sliding window size.
-const WINDOW: usize = 32768;
+pub(super) const WINDOW: usize = 32768;
 /// Hash table size; a power of two so the mask is cheap.
 const HASH_SIZE: usize = 1 << 15;
 /// Symbols per block: as zlib's default, enough for the code to fit the data,
 /// few enough that it can change as the data does.
-const BLOCK_SYMBOLS: usize = 16 * 1024;
+pub(super) const BLOCK_SYMBOLS: usize = 16 * 1024;
 /// The longest a stored block can be.
-const MAX_STORED: usize = 65535;
+pub(super) const MAX_STORED: usize = 65535;
 /// The order in which code-length code lengths are sent (§3.2.7).
 const CODE_LENGTH_ORDER: [usize; 19] = [
     16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
@@ -241,16 +241,32 @@ struct Matcher {
     prev: Vec<u32>,
     inserted: usize,
     depth: usize,
+    /// The farthest a match may reach back, plus one: at most [`WINDOW`].
+    window: usize,
 }
 
 impl Matcher {
-    fn new(depth: usize) -> Self {
+    fn new(depth: usize, window: usize) -> Self {
         Self {
             head: vec![0; HASH_SIZE],
             prev: vec![0; WINDOW],
             inserted: 0,
             depth,
+            window,
         }
+    }
+
+    /// Forget the first `by` positions, a multiple of [`WINDOW`], as the
+    /// data they index is dropped from the front: every position moves down
+    /// by `by`, and one that falls below the start ends its chain, as it
+    /// would have for being out of the window. The ring's slots stay put,
+    /// since `by` is a multiple of its size.
+    fn rebase(&mut self, by: usize) {
+        let by32 = by as u32;
+        for entry in self.head.iter_mut().chain(self.prev.iter_mut()) {
+            *entry = entry.saturating_sub(by32);
+        }
+        self.inserted = self.inserted.saturating_sub(by);
     }
 
     /// Insert every position before `end` not yet inserted.
@@ -274,7 +290,7 @@ impl Matcher {
         if at + MIN_MATCH > data.len() {
             return (0, 0);
         }
-        let lowest = at.saturating_sub(WINDOW - 1);
+        let lowest = at.saturating_sub(self.window - 1);
         let mut candidate = self.head.get(hash3(data, at)).copied().unwrap_or(0) as usize;
         let (mut best, mut distance) = (0, 0);
         let mut tries = self.depth;
@@ -306,40 +322,97 @@ impl Matcher {
 
 /// One symbol of the LZ77 parse: a literal byte, or a match.
 #[derive(Debug, Clone, Copy)]
-enum Token {
+pub(super) enum Token {
     Literal(u8),
     Match { length: u16, distance: u16 },
 }
 
-/// Parse `data` into tokens, with lazy matching when `lazy`: a match is
-/// deferred one byte if the next position starts a longer one.
-fn tokenize(data: &[u8], depth: usize, lazy: bool) -> Vec<Token> {
-    let mut matcher = Matcher::new(depth);
-    let mut tokens = Vec::with_capacity(data.len() / 3 + 16);
-    let mut at = 0;
-    while at < data.len() {
-        let (mut length, mut distance) = matcher.best(data, at);
-        if length == 0 {
-            tokens.push(Token::Literal(data.get(at).copied().unwrap_or(0)));
-            at += 1;
-            continue;
+impl Token {
+    /// How many input bytes the token stands for.
+    pub(super) fn covers(self) -> usize {
+        match self {
+            Self::Literal(_) => 1,
+            Self::Match { length, .. } => usize::from(length),
         }
-        while lazy && length < MAX_MATCH {
-            let (next, next_distance) = matcher.best(data, at + 1);
-            if next <= length {
-                break;
-            }
-            tokens.push(Token::Literal(data.get(at).copied().unwrap_or(0)));
-            at += 1;
-            length = next;
-            distance = next_distance;
-        }
-        tokens.push(Token::Match {
-            length: length as u16,
-            distance: distance as u16,
-        });
-        at += length;
     }
+}
+
+/// How far past a parse step's first position the step can read: the lazy
+/// search can move up to `MAX_MATCH - MIN_MATCH` bytes on, and the match it
+/// then looks for runs up to `MAX_MATCH` past the position after that.
+/// Parsing only positions this far from the end of what is buffered makes
+/// a stream's parse the same as the one-shot parse of the same input.
+pub(super) const LOOKAHEAD: usize = 2 * MAX_MATCH + 2 * MIN_MATCH;
+
+/// The LZ77 parse, resumable: one-shot compression runs it over the whole
+/// input, a stream over what it has buffered so far.
+pub(super) struct Parser {
+    matcher: Matcher,
+    /// The next position to parse.
+    pub(super) at: usize,
+    lazy: bool,
+}
+
+impl Parser {
+    /// A parse at `level` whose matches reach back less than `window` bytes.
+    pub(super) fn new(level: Level, window: usize) -> Self {
+        Self {
+            matcher: Matcher::new(level.search_depth(), window),
+            at: 0,
+            lazy: level.get() >= 4,
+        }
+    }
+
+    /// Parse steps starting before `end`, appending to `tokens` until it
+    /// holds at least `max_tokens`. With lazy matching, a match is deferred
+    /// one byte if the next position starts a longer one.
+    pub(super) fn run(
+        &mut self,
+        data: &[u8],
+        end: usize,
+        tokens: &mut Vec<Token>,
+        max_tokens: usize,
+    ) {
+        let matcher = &mut self.matcher;
+        let mut at = self.at;
+        while at < end && tokens.len() < max_tokens {
+            let (mut length, mut distance) = matcher.best(data, at);
+            if length == 0 {
+                tokens.push(Token::Literal(data.get(at).copied().unwrap_or(0)));
+                at += 1;
+                continue;
+            }
+            while self.lazy && length < MAX_MATCH {
+                let (next, next_distance) = matcher.best(data, at + 1);
+                if next <= length {
+                    break;
+                }
+                tokens.push(Token::Literal(data.get(at).copied().unwrap_or(0)));
+                at += 1;
+                length = next;
+                distance = next_distance;
+            }
+            tokens.push(Token::Match {
+                length: length as u16,
+                distance: distance as u16,
+            });
+            at += length;
+        }
+        self.at = at;
+    }
+
+    /// Drop the first `by` positions (a multiple of [`WINDOW`]) as the
+    /// caller drops that much data from the front of its buffer.
+    pub(super) fn rebase(&mut self, by: usize) {
+        self.matcher.rebase(by);
+        self.at -= by;
+    }
+}
+
+/// Parse all of `data` at `level`.
+fn tokenize(data: &[u8], level: Level) -> Vec<Token> {
+    let mut tokens = Vec::with_capacity(data.len() / 3 + 16);
+    Parser::new(level, WINDOW).run(data, data.len(), &mut tokens, usize::MAX);
     tokens
 }
 
@@ -437,14 +510,14 @@ fn bump(counts: &mut [u32], symbol: usize) {
 }
 
 /// A block's symbols and the input bytes they cover.
-struct Block<'a> {
-    tokens: &'a [Token],
-    bytes: &'a [u8],
-    last: bool,
+pub(super) struct Block<'a> {
+    pub(super) tokens: &'a [Token],
+    pub(super) bytes: &'a [u8],
+    pub(super) last: bool,
 }
 
 /// Write one block as whichever of stored, fixed and dynamic is smallest.
-fn write_block(writer: &mut BitWriter, block: &Block<'_>) -> Result<()> {
+pub(super) fn write_block(writer: &mut BitWriter, block: &Block<'_>) -> Result<()> {
     // Symbol frequencies, with the end-of-block code.
     let mut lit = [0_u32; 286];
     let mut dist = [0_u32; 30];
@@ -519,9 +592,15 @@ fn write_block(writer: &mut BitWriter, block: &Block<'_>) -> Result<()> {
         + 5 * dist.iter().map(|&c| u64::from(c)).sum::<u64>()
         + extra_bits;
 
-    // Stored: byte-aligned, five bytes of framing per 64 KiB.
+    // Stored: byte-aligned, five bytes of framing per 64 KiB. Only possible
+    // with the bytes: a stream drops them from a block too long to store.
+    let covered: usize = block.tokens.iter().map(|t| t.covers()).sum();
     let stored_blocks = block.bytes.len().div_ceil(MAX_STORED).max(1) as u64;
-    let stored = 8 * block.bytes.len() as u64 + stored_blocks * (3 + 7 + 32);
+    let stored = if block.bytes.len() == covered {
+        8 * block.bytes.len() as u64 + stored_blocks * (3 + 7 + 32)
+    } else {
+        u64::MAX
+    };
 
     if stored < dynamic.min(fixed) {
         let mut chunks = block.bytes.chunks(MAX_STORED).peekable();
@@ -609,7 +688,7 @@ pub fn deflate(data: &[u8], level: Level) -> Result<Vec<u8>> {
     if level == Level::NONE {
         return Ok(deflate_stored(data));
     }
-    let tokens = tokenize(data, level.search_depth(), level.get() >= 4);
+    let tokens = tokenize(data, level);
     let mut writer = BitWriter::default();
     let mut at = 0;
     let mut chunks = tokens.chunks(BLOCK_SYMBOLS).peekable();
@@ -624,13 +703,7 @@ pub fn deflate(data: &[u8], level: Level) -> Result<Vec<u8>> {
         )?;
     }
     while let Some(chunk) = chunks.next() {
-        let covered: usize = chunk
-            .iter()
-            .map(|t| match *t {
-                Token::Literal(_) => 1,
-                Token::Match { length, .. } => usize::from(length),
-            })
-            .sum();
+        let covered: usize = chunk.iter().map(|t| t.covers()).sum();
         let bytes = data.get(at..at + covered).unwrap_or(&[]);
         write_block(
             &mut writer,
@@ -674,6 +747,14 @@ fn deflate_stored(data: &[u8]) -> Vec<u8> {
 ///
 /// As [`deflate`].
 pub fn zlib_compress(data: &[u8], level: Level) -> Result<Vec<u8>> {
+    let mut out = zlib_header(level).to_vec();
+    out.extend_from_slice(&deflate(data, level)?);
+    out.extend_from_slice(&Adler32::of(data).to_be_bytes());
+    Ok(out)
+}
+
+/// The two-byte zlib header (RFC 1950 §2.2) for a stream at `level`.
+pub(crate) fn zlib_header(level: Level) -> [u8; 2] {
     // CMF: deflate (8) with a 32 KiB window (7 << 4).
     let cmf = 0x78_u8;
     // FLG carries the level hint and makes the 16-bit header divisible by 31.
@@ -686,13 +767,7 @@ pub fn zlib_compress(data: &[u8], level: Level) -> Result<Vec<u8>> {
     let mut flg = level_bits << 6;
     let check = (u16::from(cmf) << 8) | u16::from(flg);
     flg += (31 - (check % 31) % 31) as u8;
-
-    let mut out = Vec::new();
-    out.push(cmf);
-    out.push(flg);
-    out.extend_from_slice(&deflate(data, level)?);
-    out.extend_from_slice(&Adler32::of(data).to_be_bytes());
-    Ok(out)
+    [cmf, flg]
 }
 
 #[cfg(test)]
@@ -984,7 +1059,7 @@ mod tests {
 
     #[test]
     fn the_matcher_holds_a_fixed_window() {
-        let matcher = Matcher::new(16);
+        let matcher = Matcher::new(16, WINDOW);
         assert_eq!(
             (matcher.head.len(), matcher.prev.len()),
             (HASH_SIZE, WINDOW)

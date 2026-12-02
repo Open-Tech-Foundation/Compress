@@ -9,6 +9,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Streaming encoders for deflate, zlib and gzip (`deflate::Encoder`,
+  `zlib::Encoder`, `gzip::Encoder`), with `push`, `flush` and `finish`.
+  Without flushes the output is byte for byte the one-shot `compress`
+  output; memory stays under 1 MiB whatever the input. `Flush::Sync` makes
+  everything so far decodable and ends on `00 00 FF FF`; `Flush::Full` also
+  lets decoding restart there. `deflate::Encoder::with_window_bits` keeps
+  matches within 2^8…2^15 bytes, for WebSocket permessage-deflate (RFC 7692).
+  Checked against zlib (flush by flush), GNU gzip and `miniz_oxide`; a new
+  fuzz target, `deflate_stream`, drives pushes and flushes.
+- `docs/PLAN.md` gains phases C6–C11: streaming encoders, Snappy, LZ4,
+  Zstandard flush and dictionaries, xz and bzip2, and integration features.
+
 - `LzwDecoder::with_early_change` and `LzwEncoder::with_early_change` select
   when the code width grows, independently of the bit order. PDF streams with
   `/EarlyChange 0` now decode, with `LzwDecoder::tiff().with_early_change(false)`;

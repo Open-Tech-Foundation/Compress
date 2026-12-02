@@ -17,6 +17,7 @@
 use alloc::{format, vec::Vec};
 
 use crate::checksum::Crc32;
+pub use crate::deflate::Flush;
 use crate::deflate::{Inflater, Level};
 use crate::{Error, Result};
 
@@ -88,19 +89,20 @@ impl Default for Header {
 ///
 /// Returns [`Error`] only if `data` is too large to describe.
 pub fn compress(data: &[u8], level: Level) -> Result<Vec<u8>> {
+    compress_with(data, level, &default_header(level))
+}
+
+/// The header [`compress`] writes: the default, with XFL set from `level`.
+fn default_header(level: Level) -> Header {
     let xfl = match level.get() {
         9 => 2,
         0 | 1 => 4,
         _ => 0,
     };
-    compress_with(
-        data,
-        level,
-        &Header {
-            xfl,
-            ..Header::default()
-        },
-    )
+    Header {
+        xfl,
+        ..Header::default()
+    }
 }
 
 /// Compress `data` as a single member with `header`.
@@ -111,6 +113,15 @@ pub fn compress(data: &[u8], level: Level) -> Result<Vec<u8>> {
 /// than [`MAX_FIELD`], or the extra field is longer than 65,535 bytes.
 pub fn compress_with(data: &[u8], level: Level, header: &Header) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len() / 2 + 64);
+    write_header(header, &mut out)?;
+    out.extend_from_slice(&crate::deflate::compress(data, level)?);
+    out.extend_from_slice(&Crc32::of(data).to_le_bytes());
+    out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    Ok(out)
+}
+
+/// Append `header`'s bytes (§2.3) to `out`.
+fn write_header(header: &Header, out: &mut Vec<u8>) -> Result<()> {
     let flag = |set: bool, bit: u8| if set { bit } else { 0 };
     let flags = flag(header.text, FTEXT)
         | flag(header.header_crc, FHCRC)
@@ -145,13 +156,116 @@ pub fn compress_with(data: &[u8], level: Level, header: &Header) -> Result<Vec<u
         }
     }
     if header.header_crc {
-        let crc = Crc32::of(&out);
+        let crc = Crc32::of(out);
         out.extend_from_slice(&(crc as u16).to_le_bytes());
     }
-    out.extend_from_slice(&crate::deflate::compress(data, level)?);
-    out.extend_from_slice(&Crc32::of(data).to_le_bytes());
-    out.extend_from_slice(&(data.len() as u32).to_le_bytes());
-    Ok(out)
+    Ok(())
+}
+
+/// An incremental gzip compressor, writing one member: the header, a
+/// streaming deflate body, then the CRC-32 and length.
+///
+/// With no flushes its output is byte for byte what [`compress`] (or
+/// [`compress_with`], given the same header) produces for all the input at
+/// once.
+///
+/// ```
+/// use otf_compress::{deflate::Level, gzip};
+///
+/// let mut encoder = gzip::Encoder::new(Level::DEFAULT);
+/// let mut packed = encoder.push(b"one, ")?;
+/// packed.extend(encoder.push(b"two")?);
+/// packed.extend(encoder.finish()?);
+/// assert_eq!(gzip::decompress(&packed, 1024)?, b"one, two");
+/// # Ok::<(), otf_compress::Error>(())
+/// ```
+#[derive(Debug)]
+pub struct Encoder {
+    deflate: crate::deflate::Encoder,
+    /// The header, until the first output takes it.
+    header: Option<Vec<u8>>,
+    crc: Crc32,
+    /// The input's length modulo 2^32, as ISIZE records it.
+    size: u32,
+    finished: bool,
+}
+
+impl Encoder {
+    /// An encoder at `level` with the header [`compress`] writes.
+    #[must_use]
+    pub fn new(level: Level) -> Self {
+        let mut header = Vec::new();
+        // The default header has no field that can be refused.
+        let _ = write_header(&default_header(level), &mut header);
+        Self::build(level, header)
+    }
+
+    /// An encoder at `level` writing `header`.
+    ///
+    /// # Errors
+    ///
+    /// As [`compress_with`].
+    pub fn with_header(level: Level, header: &Header) -> Result<Self> {
+        let mut bytes = Vec::new();
+        write_header(header, &mut bytes)?;
+        Ok(Self::build(level, bytes))
+    }
+
+    fn build(level: Level, header: Vec<u8>) -> Self {
+        Self {
+            deflate: crate::deflate::Encoder::new(level),
+            header: Some(header),
+            crc: Crc32::new(),
+            size: 0,
+            finished: false,
+        }
+    }
+
+    /// Compress `data`, returning whatever output is ready.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error`] after [`Encoder::finish`].
+    pub fn push(&mut self, data: &[u8]) -> Result<Vec<u8>> {
+        let mut out = self.start()?;
+        self.crc.update(data);
+        self.size = self.size.wrapping_add(data.len() as u32);
+        out.extend(self.deflate.push(data)?);
+        Ok(out)
+    }
+
+    /// Make everything pushed so far decodable; see [`Flush`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error`] after [`Encoder::finish`].
+    pub fn flush(&mut self, mode: Flush) -> Result<Vec<u8>> {
+        let mut out = self.start()?;
+        out.extend(self.deflate.flush(mode)?);
+        Ok(out)
+    }
+
+    /// End the member and return the rest of the output.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error`] if the member has already been finished.
+    pub fn finish(&mut self) -> Result<Vec<u8>> {
+        let mut out = self.start()?;
+        out.extend(self.deflate.finish()?);
+        out.extend_from_slice(&self.crc.finish().to_le_bytes());
+        out.extend_from_slice(&self.size.to_le_bytes());
+        self.finished = true;
+        Ok(out)
+    }
+
+    /// The header, the first time any output is asked for.
+    fn start(&mut self) -> Result<Vec<u8>> {
+        if self.finished {
+            return Err(Error::usage("gzip", "the member has already been finished"));
+        }
+        Ok(self.header.take().unwrap_or_default())
+    }
 }
 
 /// Decompress every member of `data`, producing at most `limit` bytes.
@@ -845,5 +959,75 @@ mod tests {
             total += decoder.finish().unwrap().len();
             assert_eq!(total, 2 * data.len());
         }
+    }
+
+    /// Pushes of 0, 1, 7 and 1000 bytes in turn, then `finish`.
+    fn stream(encoder: &mut Encoder, data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut rest = data;
+        for size in [0, 1, 7, 1000].into_iter().cycle() {
+            if rest.is_empty() {
+                break;
+            }
+            let (piece, tail) = rest.split_at(size.min(rest.len()));
+            out.extend(encoder.push(piece).unwrap());
+            rest = tail;
+        }
+        out.extend(encoder.finish().unwrap());
+        out
+    }
+
+    #[test]
+    fn the_streaming_encoder_matches_one_shot() {
+        let data = sample();
+        for level in [Level::NONE, Level::FAST, Level::DEFAULT, Level::BEST] {
+            assert_eq!(
+                stream(&mut Encoder::new(level), &data),
+                compress(&data, level).unwrap()
+            );
+            assert_eq!(
+                stream(&mut Encoder::new(level), &[]),
+                compress(&[], level).unwrap()
+            );
+            for header in every_header() {
+                assert_eq!(
+                    stream(&mut Encoder::with_header(level, &header).unwrap(), &data),
+                    compress_with(&data, level, &header).unwrap()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_flushed_member_decodes_up_to_the_flush() {
+        let data = sample();
+        let (head, tail) = data.split_at(10_000);
+        let mut encoder = Encoder::new(Level::DEFAULT);
+        let mut out = encoder.push(head).unwrap();
+        out.extend(encoder.flush(Flush::Sync).unwrap());
+        let mut decoder = Decoder::new(data.len());
+        assert_eq!(decoder.push(&out).unwrap(), head);
+        let mut rest = encoder.push(tail).unwrap();
+        rest.extend(encoder.flush(Flush::Full).unwrap());
+        rest.extend(encoder.finish().unwrap());
+        assert_eq!(decoder.push(&rest).unwrap(), tail);
+        assert!(decoder.finish().unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_encoder_refuses_a_bad_header_and_calls_after_finish() {
+        let bad = Header {
+            name: Some(b"a\0b".to_vec()),
+            ..Header::default()
+        };
+        assert!(Encoder::with_header(Level::DEFAULT, &bad).is_err());
+        let mut encoder = Encoder::new(Level::DEFAULT);
+        encoder.finish().unwrap();
+        assert_eq!(
+            encoder.push(b"x").unwrap_err().kind(),
+            crate::ErrorKind::Usage
+        );
+        assert!(encoder.flush(Flush::Sync).is_err());
+        assert!(encoder.finish().is_err());
     }
 }

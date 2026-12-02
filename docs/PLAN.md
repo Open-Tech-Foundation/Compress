@@ -176,6 +176,13 @@ window to 2^8…2^15 bytes, as RFC 7692 permessage-deflate negotiates with
 - gzip streams decode with the `gzip` tool.
 - **Unlocks:** `CompressionStream` and archive writing in ES-Runtime without
   `flate2`; WebSocket permessage-deflate.
+- ✅ Done: `deflate::Encoder`, `zlib::Encoder`, `gzip::Encoder`, with
+  `Flush::Sync` and `Flush::Full`, and raw-deflate windows of 8–15 bits.
+  Identical to one-shot without flushes, at every level and any split;
+  decoded by zlib flush by flush (through Python's `zlib` and `flate2`), by
+  `miniz_oxide` and by GNU gzip; zlib with a window of 2^n decodes our
+  window-n streams. Memory under 1 MiB: a block's input past 64 KiB is not
+  kept, since a block that long is never cheapest stored.
 
 ### C7 — Snappy
 Raw block format and the framing format (`sNaPpY`, masked CRC-32C), both

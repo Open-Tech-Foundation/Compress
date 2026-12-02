@@ -182,3 +182,168 @@ fn the_limit_holds_on_reference_output() {
     );
     assert_eq!(zlib_decompress(&bomb, data.len()).unwrap(), data);
 }
+
+/// Decode with `zlib.decompressobj(wbits)`, requiring the stream to end
+/// exactly where the input does.
+fn reference_decode(wbits: i32, input: &[u8]) -> Option<Vec<u8>> {
+    python(
+        &format!(
+            "import sys,zlib; d=zlib.decompressobj({wbits}); \
+             out=d.decompress(sys.stdin.buffer.read()); \
+             assert d.eof and not d.unused_data, 'not one whole stream'; \
+             sys.stdout.buffer.write(out)"
+        ),
+        input,
+    )
+}
+
+/// Decode a stream that has not ended, returning what zlib can produce
+/// from it so far (`Z_SYNC_FLUSH`).
+fn reference_decode_so_far(wbits: i32, input: &[u8]) -> Option<Vec<u8>> {
+    python(
+        &format!(
+            "import sys,zlib; d=zlib.decompressobj({wbits}); \
+             sys.stdout.buffer.write(d.decompress(sys.stdin.buffer.read()))"
+        ),
+        input,
+    )
+}
+
+/// A raw, zlib or gzip streaming encoder, driven uniformly.
+enum Streaming {
+    Raw(deflate::Encoder),
+    Zlib(otf_compress::zlib::Encoder),
+    #[cfg(feature = "gzip")]
+    Gzip(otf_compress::gzip::Encoder),
+}
+
+impl Streaming {
+    fn push(&mut self, data: &[u8]) -> Vec<u8> {
+        match self {
+            Self::Raw(e) => e.push(data),
+            Self::Zlib(e) => e.push(data),
+            #[cfg(feature = "gzip")]
+            Self::Gzip(e) => e.push(data),
+        }
+        .unwrap()
+    }
+
+    fn flush(&mut self, mode: deflate::Flush) -> Vec<u8> {
+        match self {
+            Self::Raw(e) => e.flush(mode),
+            Self::Zlib(e) => e.flush(mode),
+            #[cfg(feature = "gzip")]
+            Self::Gzip(e) => e.flush(mode),
+        }
+        .unwrap()
+    }
+
+    fn finish(&mut self) -> Vec<u8> {
+        match self {
+            Self::Raw(e) => e.finish(),
+            Self::Zlib(e) => e.finish(),
+            #[cfg(feature = "gzip")]
+            Self::Gzip(e) => e.finish(),
+        }
+        .unwrap()
+    }
+}
+
+/// A format's name, its `wbits` for Python's zlib, and a maker of encoders.
+type Format = (&'static str, i32, fn(Level) -> Streaming);
+
+/// Every format's streaming encoder, with pushes and flushes of both kinds
+/// interleaved, decodes with zlib to the input.
+#[test]
+fn reference_decodes_our_streams_with_flushes() {
+    use deflate::Flush;
+    #[cfg_attr(not(feature = "gzip"), allow(unused_mut))]
+    let mut formats: Vec<Format> = vec![
+        ("raw", -15, |l| Streaming::Raw(deflate::Encoder::new(l))),
+        ("zlib", 15, |l| {
+            Streaming::Zlib(otf_compress::zlib::Encoder::new(l))
+        }),
+    ];
+    #[cfg(feature = "gzip")]
+    formats.push(("gzip", 31, |l| {
+        Streaming::Gzip(otf_compress::gzip::Encoder::new(l))
+    }));
+    for (name, data) in samples() {
+        for (format, wbits, make) in &formats {
+            for level in [0, 1, 4, 9] {
+                let mut encoder = make(Level::new(level).unwrap());
+                let mut out = Vec::new();
+                for (i, piece) in data.chunks(23_456).enumerate() {
+                    out.extend(encoder.push(piece));
+                    match i % 3 {
+                        0 => out.extend(encoder.flush(Flush::Sync)),
+                        1 => out.extend(encoder.flush(Flush::Full)),
+                        _ => {}
+                    }
+                }
+                out.extend(encoder.finish());
+                let Some(back) = reference_decode(*wbits, &out) else {
+                    return;
+                };
+                assert!(
+                    back == data,
+                    "{format} {name} level {level}: zlib decoded different bytes"
+                );
+            }
+        }
+    }
+}
+
+/// After a sync flush, zlib's inflate returns every byte pushed so far; after
+/// a full flush, a fresh inflate started there decodes the rest.
+#[test]
+fn flush_points_are_what_zlib_expects() {
+    use deflate::Flush;
+    for (name, data) in samples() {
+        let (head, tail) = data.split_at(data.len() / 2);
+        for level in [0, 1, 6, 9] {
+            let mut encoder = deflate::Encoder::new(Level::new(level).unwrap());
+            let mut first = encoder.push(head).unwrap();
+            first.extend(encoder.flush(Flush::Sync).unwrap());
+            let Some(so_far) = reference_decode_so_far(-15, &first) else {
+                return;
+            };
+            assert!(
+                so_far == head,
+                "{name} level {level}: zlib did not get everything before a sync flush"
+            );
+
+            let mut second = encoder.push(tail).unwrap();
+            second.extend(encoder.flush(Flush::Full).unwrap());
+            let mut third = encoder.push(head).unwrap();
+            third.extend(encoder.finish().unwrap());
+            let alone = reference_decode(-15, &third).unwrap();
+            assert!(
+                alone == head,
+                "{name} level {level}: what follows a full flush did not decode alone"
+            );
+        }
+    }
+}
+
+/// With a window of 2^n, zlib inflating with a window of 2^n, which refuses
+/// any distance "too far back", decodes the stream.
+#[test]
+fn limited_windows_decode_with_that_window() {
+    let mut data = Vec::new();
+    for i in 0..30_000_u32 {
+        data.extend_from_slice(format!("record {:05}; ", i % 4_000).as_bytes());
+    }
+    for bits in 8..=15_u8 {
+        for level in [1, 6, 9] {
+            let mut encoder =
+                deflate::Encoder::with_window_bits(Level::new(level).unwrap(), bits).unwrap();
+            let mut out = encoder.push(&data).unwrap();
+            out.extend(encoder.finish().unwrap());
+            let Some(back) = reference_decode(-i32::from(bits), &out) else {
+                return;
+            };
+            assert!(back == data, "{bits} bits, level {level}");
+        }
+    }
+}

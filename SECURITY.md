@@ -22,8 +22,11 @@ precisely: what is bounded, what is left to you, and what the testing
 establishes. Where a guarantee is checked by a test, the test is named.
 
 Encoders are for data you chose to compress. They are memory-safe and do not
-panic, but their memory and time follow their input and level, and they take
-no limits.
+panic, but they take no limits: their time follows their input and level, and
+so does the memory of the one-shot `compress` functions. The streaming
+deflate, zlib and gzip encoders hold a fixed amount whatever the input:
+under 1 MiB besides the output each call returns (`memory_is_bounded` in
+`src/deflate/stream.rs`).
 
 ### What every decoder guarantees
 
