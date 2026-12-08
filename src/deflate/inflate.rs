@@ -565,7 +565,6 @@ impl Inflater {
     /// DEFLATE stream — for zlib, that is the Adler-32 trailer.
     /// How many fed bytes have not been consumed yet: once the stream ends,
     /// exactly what [`Inflater::drain_unconsumed_input`] returns.
-    #[cfg_attr(not(feature = "gzip"), allow(dead_code, reason = "used by gzip"))]
     pub(crate) fn unconsumed_input(&self) -> usize {
         self.reader.unconsumed_len()
     }
@@ -1000,6 +999,7 @@ pub struct ZlibStream {
     /// The trailer, accumulated once the deflate stream is finished.
     trailer: Vec<u8>,
     ended: bool,
+    exact: bool,
 }
 
 impl ZlibStream {
@@ -1013,7 +1013,20 @@ impl ZlibStream {
             adler: Adler32::new(),
             trailer: Vec::with_capacity(4),
             ended: false,
+            exact: false,
         }
+    }
+
+    /// Hold the input to exactly one stream: a byte after the Adler-32 is an
+    /// error, where by default it is ignored.
+    ///
+    /// The default suits containers that pad what follows a stream (PDF);
+    /// this suits a transport whose input *is* the stream, such as HTTP's
+    /// `Content-Encoding` or the web's `DecompressionStream`.
+    #[must_use]
+    pub const fn exact(mut self) -> Self {
+        self.exact = true;
+        self
     }
 
     /// Supply more compressed bytes and return whatever they decoded to.
@@ -1069,7 +1082,7 @@ impl ZlibStream {
         }
 
         if self.inflater.is_finished() {
-            self.collect_trailer(data);
+            self.collect_trailer(data)?;
             return Ok(Vec::new());
         }
 
@@ -1083,18 +1096,27 @@ impl ZlibStream {
         // when the trailer straddles two feeds.
         if self.inflater.is_finished() {
             let leftover = self.inflater.drain_unconsumed_input();
-            self.collect_trailer(&leftover);
+            self.collect_trailer(&leftover)?;
         }
         Ok(out)
     }
 
-    /// Keep up to four trailing bytes, which carry the Adler-32.
-    fn collect_trailer(&mut self, data: &[u8]) {
+    /// Keep up to four trailing bytes, which carry the Adler-32; past them,
+    /// input is ignored, or an error when [`Self::exact`].
+    fn collect_trailer(&mut self, data: &[u8]) -> Result<()> {
         for &byte in data {
             if self.trailer.len() < 4 {
                 self.trailer.push(byte);
+            } else if self.exact {
+                return Err(Error::malformed(
+                    "zlib",
+                    "input continues after the end of the stream",
+                ));
+            } else {
+                break;
             }
         }
+        Ok(())
     }
 
     /// Declare the input over and verify the checksum.
@@ -1122,7 +1144,7 @@ impl ZlibStream {
             return Err(truncated());
         }
         let leftover = self.inflater.drain_unconsumed_input();
-        self.collect_trailer(&leftover);
+        self.collect_trailer(&leftover)?;
 
         if self.trailer.len() < 4 {
             return Err(Error::truncated(

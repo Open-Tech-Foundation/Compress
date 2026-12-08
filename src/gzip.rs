@@ -337,6 +337,8 @@ pub struct Decoder {
     /// Whether the current member has begun: between members this is false,
     /// and the input may end there.
     in_member: bool,
+    /// One member only: see [`Decoder::exact`].
+    exact: bool,
 }
 
 impl Decoder {
@@ -361,7 +363,20 @@ impl Decoder {
             limit,
             members: 0,
             in_member: false,
+            exact: false,
         }
+    }
+
+    /// Hold the input to exactly one member: a byte after its trailer is an
+    /// error, where by default it begins another member (RFC 1952 §2.2).
+    ///
+    /// The default is what `gzip -d` does with a concatenated file; this
+    /// suits a transport whose input *is* one stream, such as HTTP's
+    /// `Content-Encoding` or the web's `DecompressionStream`.
+    #[must_use]
+    pub const fn exact(mut self) -> Self {
+        self.exact = true;
+        self
     }
 
     /// The first member's header, once it has been read.
@@ -451,6 +466,12 @@ impl Decoder {
             let Some(&byte) = self.pending.get(self.position) else {
                 break;
             };
+            if self.exact && self.members > 0 && !self.in_member {
+                return Err(Error::malformed(
+                    "gzip",
+                    "input continues after the end of the member",
+                ));
+            }
             self.position += 1;
             self.in_member = true;
             self.header_byte(byte)?;

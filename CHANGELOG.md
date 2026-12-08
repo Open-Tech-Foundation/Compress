@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `exact()` on the streaming deflate, zlib and gzip decoders holds the input
+  to exactly one stream: a byte after it is a `Malformed` error. By default
+  deflate and zlib ignore what follows the stream, as PDF's Flate streams
+  need, and gzip reads it as a further member, as `gzip -d` does; neither
+  suits a transport whose input *is* one stream, such as HTTP's
+  `Content-Encoding` or the web's `DecompressionStream`, where bytes one
+  reader ignores are bytes another may read. The default is unchanged.
+  Brotli already refuses trailing input. Tested in `tests/exact_streams.rs`
+  and fuzzed by the new `exact_streams` target.
+
 ### Fixed
 
 - The libsnappy test compared bytes against whatever libsnappy was

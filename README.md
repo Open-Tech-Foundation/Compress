@@ -130,8 +130,8 @@ encoding are separate features because the encoder is much larger to build.
 
 | Format | Decode | Encode |
 | --- | --- | --- |
-| **Deflate, zlib** (RFC 1951, 1950) | Streaming, Adler-32 checked | Levels 0–9; each block dynamic, fixed or stored, whichever is smallest; streaming with sync and full flush, and windows of 8–15 bits for WebSocket permessage-deflate |
-| **gzip** (RFC 1952) | Multi-member; every header field parsed and verified, header CRC included | Any header: name, comment, extra, mtime, header CRC; one-shot or streaming |
+| **Deflate, zlib** (RFC 1951, 1950) | Streaming, Adler-32 checked; input after the stream is ignored, or refused with `exact()` | Levels 0–9; each block dynamic, fixed or stored, whichever is smallest; streaming with sync and full flush, and windows of 8–15 bits for WebSocket permessage-deflate |
+| **gzip** (RFC 1952) | Multi-member, or exactly one with `exact()`; every header field parsed and verified, header CRC included | Any header: name, comment, extra, mtime, header CRC; one-shot or streaming |
 | **LZW** | GIF (LSB-first), TIFF and PDF (MSB-first; PDF's `EarlyChange` 1 or 0) | Both dialects; TIFF output byte-identical to libtiff |
 | **PackBits** | TIFF and Apple | About 1% smaller than libtiff's over the test corpus |
 | **RunLength** (PDF `RunLengthDecode`) | Stops at end-of-data | Byte-identical to Ghostscript |

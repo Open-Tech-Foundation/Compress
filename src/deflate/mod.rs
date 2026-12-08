@@ -46,6 +46,7 @@ pub fn decompress(data: &[u8], limit: usize) -> Result<Vec<u8>> {
 pub struct Decoder {
     inflater: Inflater,
     life: crate::lifecycle::Lifecycle,
+    exact: bool,
 }
 
 impl Decoder {
@@ -55,7 +56,32 @@ impl Decoder {
         Self {
             inflater: Inflater::new(limit),
             life: crate::lifecycle::Lifecycle::default(),
+            exact: false,
         }
+    }
+
+    /// Hold the input to exactly one stream: a byte after the final block is
+    /// an error, where by default it is ignored.
+    ///
+    /// The default suits containers that pad what follows a stream (PDF);
+    /// this suits a transport whose input *is* the stream, such as HTTP's
+    /// `Content-Encoding` or the web's `DecompressionStream`, where ignored
+    /// bytes are bytes a reader on the other side may see differently.
+    #[must_use]
+    pub const fn exact(mut self) -> Self {
+        self.exact = true;
+        self
+    }
+
+    /// An error if the stream has ended and input follows it.
+    fn check_end(&self) -> Result<()> {
+        if self.exact && self.inflater.is_finished() && self.inflater.unconsumed_input() > 0 {
+            return Err(crate::Error::malformed(
+                "deflate",
+                "input continues after the end of the stream",
+            ));
+        }
+        Ok(())
     }
 
     /// Supply more compressed bytes and return whatever they decoded to.
@@ -99,6 +125,7 @@ impl Decoder {
         self.inflater.feed(data);
         let mut out = Vec::new();
         self.inflater.decode_into(&mut out)?;
+        self.check_end()?;
         Ok(out)
     }
 
@@ -114,6 +141,7 @@ impl Decoder {
         if !self.inflater.is_finished() {
             return Err(crate::Error::truncated("deflate", "stream is truncated"));
         }
+        self.check_end()?;
         Ok(out)
     }
 }
