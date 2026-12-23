@@ -65,6 +65,15 @@ extern crate std;
 #[cfg(feature = "brotli")]
 pub mod brotli;
 mod checksum;
+#[cfg(any(
+    feature = "deflate",
+    feature = "lz4",
+    feature = "lzw",
+    feature = "snappy",
+    feature = "zstd"
+))]
+#[allow(dead_code, reason = "LZW on its own needs only some of it")]
+mod copies;
 #[cfg(feature = "deflate")]
 pub mod deflate;
 #[cfg(feature = "gzip")]

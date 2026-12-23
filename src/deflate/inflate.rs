@@ -48,6 +48,7 @@ use alloc::{boxed::Box, format, vec::Vec};
 use crate::{Error, Result};
 
 use crate::checksum::Adler32;
+use crate::copies::{SLACK, copy_wide};
 
 /// The largest back-reference distance DEFLATE permits, and therefore the
 /// amount of already-emitted output that must stay reachable.
@@ -542,14 +543,14 @@ impl Tables {
     }
 }
 
-/// The cell of a length or distance symbol, or `UNUSED` for the symbols that
-/// take part in the fixed code but never occur (286, 287).
+/// The cell of a length or distance symbol, or `UNUSED` and the length for
+/// the symbols that take part in the fixed code but never occur (286, 287).
 fn coded_value(bases: &[u16], extras: &[u8], index: usize, length: u32) -> u32 {
     match (bases.get(index), extras.get(index)) {
         (Some(&base), Some(&extra)) => {
             u32::from(base) << 16 | length << 8 | (length + u32::from(extra))
         }
-        _ => UNUSED,
+        _ => UNUSED | length,
     }
 }
 
@@ -983,11 +984,9 @@ const SYMBOL_BITS: u32 = 15 + 5 + 15 + 13;
 const FAST_INPUT: usize = 16;
 /// The room it needs before each round: three pairs of literals, a match,
 /// and what a wide copy writes past it.
-const FAST_ROOM: usize = 6 + MAX_MATCH + 2 * WIDE;
+const FAST_ROOM: usize = 6 + MAX_MATCH + SLACK;
 /// How much room to add to the output at a time.
 const GROWTH: usize = DRAIN + MAX_MATCH;
-/// The width of the fast path's copies.
-const WIDE: usize = 16;
 
 /// Extend `window` to hold at least `need` bytes past `filled`; if it does
 /// not yet, then `want`, up to [`GROWTH`].
@@ -1146,105 +1145,6 @@ fn put_literals(out: &mut [u8], at: usize, cell: u32) -> usize {
     (cell >> 24 & 3) as usize
 }
 
-/// Copy sixteen bytes within `out`.
-#[inline(always)]
-fn copy_sixteen(out: &mut [u8], from: usize, to: usize) {
-    if let Some(&bytes) = out.get(from..).and_then(|o| o.first_chunk::<WIDE>()) {
-        put_sixteen(out, to, bytes);
-    }
-}
-
-#[inline(always)]
-fn put_sixteen(out: &mut [u8], to: usize, bytes: [u8; WIDE]) {
-    if let Some(slot) = out.get_mut(to..).and_then(|o| o.first_chunk_mut::<WIDE>()) {
-        *slot = bytes;
-    }
-}
-
-/// Copy `length` bytes from `from` to `at`, which is past it, sixteen at a
-/// time, writing up to fifteen bytes beyond the match.
-///
-/// Overlapping references are legal and are how DEFLATE encodes runs: output
-/// byte `i` is byte `i - distance`, which may itself have been written by
-/// this copy.
-#[inline(always)]
-fn copy_wide(out: &mut [u8], from: usize, at: usize, length: usize) {
-    let distance = at - from;
-    if distance < WIDE {
-        repeat_wide(out, from, at, length);
-        return;
-    }
-    copy_sixteen(out, from, at);
-    if length <= WIDE {
-        return;
-    }
-    if length > 4 * WIDE && distance >= length {
-        // Long enough to pay for a call to `memmove`.
-        if at + length <= out.len() {
-            out.copy_within(from..from + length, at);
-        }
-        return;
-    }
-    let mut done = WIDE;
-    while done < length {
-        copy_sixteen(out, from + done, at + done);
-        done += WIDE;
-    }
-}
-
-/// [`copy_wide`] for a distance under sixteen: the bytes between `from` and
-/// `at` over and over.
-#[inline]
-fn repeat_wide(out: &mut [u8], from: usize, at: usize, length: usize) {
-    let distance = at - from;
-    let Some(&bytes) = out.get(from..).and_then(|o| o.first_chunk::<WIDE>()) else {
-        return;
-    };
-    // Sixteen bytes of the repeating pattern, then whole periods of it.
-    let [a, b, c, d, e, f, g, h, ..] = bytes;
-    let word = u64::from_le_bytes([a, b, c, d, e, f, g, h]);
-    let whole = match distance {
-        1 => Some(u64::from(a) * 0x0101_0101_0101_0101),
-        2 => Some((word & 0xFFFF) * 0x0001_0001_0001_0001),
-        4 => Some((word & 0xFFFF_FFFF) * 0x0000_0001_0000_0001),
-        8 => Some(word),
-        _ => None,
-    };
-    let mut pattern = [0_u8; WIDE];
-    if let Some(word) = whole {
-        for half in pattern.chunks_exact_mut(8) {
-            half.copy_from_slice(&word.to_le_bytes());
-        }
-    } else {
-        let mut source = 0;
-        for slot in &mut pattern {
-            *slot = bytes.get(source).copied().unwrap_or(0);
-            source += 1;
-            if source == distance {
-                source = 0;
-            }
-        }
-    }
-    if whole.is_some() {
-        // One bounds check for the whole run.
-        let end = at + length.next_multiple_of(WIDE);
-        for piece in out
-            .get_mut(at..end)
-            .unwrap_or(&mut [])
-            .chunks_exact_mut(WIDE)
-        {
-            piece.copy_from_slice(&pattern);
-        }
-        return;
-    }
-    let period = WIDE - WIDE % distance.max(1);
-    let mut done = 0;
-    while done < length {
-        put_sixteen(out, at + done, pattern);
-        done += period;
-    }
-}
-
 /// Decode one literal or back-reference into `window` at `filled`, which
 /// must have room for the longest match.
 ///
@@ -1259,7 +1159,9 @@ fn decode_symbol(
     limit: usize,
 ) -> Step<bool> {
     // What the input does not have stays zero. A cell found with the help
-    // of such bits is right only if it uses none of them.
+    // of such bits is right only if it uses none of them. But a code no
+    // symbol has is none whatever they turn out to be: the unassigned ones
+    // come after all others, and with zeros this is the first it could be.
     reader.fill(SYMBOL_BITS);
     let (bits, count) = (reader.bits, reader.count);
     let cell = tables.literal(bits);
@@ -1280,7 +1182,7 @@ fn decode_symbol(
         reader.skip(length)?;
         return Ok(true);
     }
-    if used(cell) > count || (cell & END == UNUSED && count < MAX_BITS as u32) {
+    if used(cell) > count {
         return Err(reader.short());
     }
     if cell & END == END {
@@ -1293,7 +1195,7 @@ fn decode_symbol(
     let length = value(cell, bits);
     let (bits, count) = (bits >> used(cell), count - used(cell));
     let far = tables.distance(bits);
-    if used(far) > count || (far & SPECIAL != 0 && count < MAX_BITS as u32) {
+    if used(far) > count {
         return Err(reader.short());
     }
     if far & SPECIAL != 0 {
@@ -1353,7 +1255,7 @@ fn read_dynamic_tables(reader: &mut BitReader, tables: &mut Tables) -> Step<()> 
         reader.fill(2 * LENGTHS_BITS);
         let at = reader.bits as usize & ((1 << LENGTHS_BITS) - 1);
         let cell = cells.get(at).copied().unwrap_or(UNUSED);
-        if used(cell) > reader.count || (cell & SPECIAL != 0 && reader.count < LENGTHS_BITS) {
+        if used(cell) > reader.count {
             return Err(reader.short());
         }
         if cell & SPECIAL != 0 {
@@ -1959,29 +1861,31 @@ mod tests {
         }
     }
 
-    #[test]
-    fn wide_copies_match_a_byte_loop_at_every_length() {
-        let start = 300;
-        let original: Vec<u8> = (0..1000_u32).map(|i| (i * 7 + i / 256) as u8).collect();
-        for distance in (1..=40).chain([64, 255, 257, 258, 259, 300]) {
-            for length in 3..=MAX_MATCH {
-                let mut wide = original.clone();
-                copy_wide(&mut wide, start - distance, start, length);
-                let mut plain = original.clone();
-                for i in start..start + length {
-                    plain[i] = plain[i - distance];
-                }
-                let end = start + length;
-                assert!(wide[..end] == plain[..end], "{length} from {distance}");
-                // Scratch past the match stays within the room set aside.
-                let reach = end + 2 * WIDE;
-                assert!(wide[reach..] == original[reach..], "{length}, {distance}");
-            }
-        }
-    }
-
     /// The fast path and the careful one are two implementations of the
     /// same thing: one byte of input at a time only the careful one runs.
+    /// More input cannot mend these, so they are not merely cut short, and a
+    /// streaming decoder need not wait for more to say so.
+    #[test]
+    fn what_is_wrong_already_is_not_reported_as_truncated() {
+        let cases: [(&str, &[u8]); 3] = [
+            // Fixed codes: 11000110 is symbol 286, and is all there.
+            ("a length symbol that never occurs", &[0x1B, 0x13]),
+            // Symbol 257, then five ones: distance symbol 31.
+            ("a distance symbol that never occurs", &[0x03, 0xF2, 0x01]),
+            ("no code length codes", &[0x2D, 0x00, 0x00, 0x00]),
+        ];
+        for (what, stream) in cases {
+            let error = inflate_to(stream, 100).unwrap_err();
+            assert_eq!(error.kind(), crate::ErrorKind::Malformed, "{what}: {error}");
+            let mut inflater = Inflater::new(100);
+            inflater.feed(stream);
+            assert!(inflater.decode().is_err(), "{what} was waited on");
+        }
+        // One bit less of the first, and it might be another symbol.
+        let error = inflate_to(&[0x1B], 100).unwrap_err();
+        assert_eq!(error.kind(), crate::ErrorKind::Truncated);
+    }
+
     #[test]
     fn the_fast_path_and_the_careful_one_agree_on_damaged_streams() {
         let mut data: Vec<u8> = b"pack my box with five dozen liquor jugs. ".repeat(60);
