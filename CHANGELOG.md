@@ -21,6 +21,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Deflate, zlib and gzip decode 2–3 times as fast, faster than
+  `miniz_oxide` on every benchmark input. Away from the ends of the input
+  and output, several symbols are decoded per 64-bit refill, through tables
+  that give up to two literals, or a length or distance with its extra
+  bits, per lookup, and matches are copied sixteen bytes at a time. One-shot
+  decoding writes straight into the buffer it returns. What decodes, and
+  the kind of error for what does not, are unchanged.
+- Adler-32 is computed in lanes the compiler can vectorize, over four times
+  as fast.
 - The benchmarks also compress images as a PNG encoder hands them to
   deflate, filtered RGBA rows: a 1200×630 card, a photograph and a
   screenshot, pinned by hash in `conformance/vectors/images.sha256`. `bench`

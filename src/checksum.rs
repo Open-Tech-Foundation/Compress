@@ -8,9 +8,9 @@
 //! frame format XXH32s. All are computed incrementally, so a streaming decoder
 //! verifies as bytes arrive rather than buffering to check afterwards.
 //!
-//! All are safe Rust without SIMD: CRCs sixteen bytes per step from tables,
-//! the xxHashes as their reference implementation's scalar code. Each
-//! matches its reference (`tests/reference_checksums.rs`).
+//! All are safe Rust without SIMD intrinsics: CRCs sixteen bytes per step from
+//! tables, Adler-32 in lanes a compiler can vectorize, the xxHashes as their
+//! reference implementation's scalar code. Each matches its reference (`tests/reference_checksums.rs`).
 
 /// The CRC-32 tables: the reflected polynomial `0xEDB8_8320`, as PNG and
 /// zlib both use.
@@ -219,13 +219,45 @@ impl Adler32 {
         // bytes of 0xFF cannot overflow a u32, so the reduction is exact.
         for chunk in bytes.chunks(Self::CHUNK) {
             let (mut a, mut b) = (self.a, self.b);
-            for &byte in chunk {
+            let mut groups = chunk.chunks_exact(Self::LANES * Self::ROWS);
+            for group in &mut groups {
+                (a, b) = Self::fold(a, b, group);
+            }
+            for &byte in groups.remainder() {
                 a += u32::from(byte);
                 b += a;
             }
             self.a = a % Self::BASE;
             self.b = b % Self::BASE;
         }
+    }
+
+    /// Bytes per row of a group, each summed in a 16-bit lane of its own, so
+    /// a compiler can add a row in one or two vector instructions.
+    const LANES: usize = 16;
+    /// Rows per group: with more, `Σ 255·i` could overflow a 16-bit lane.
+    const ROWS: usize = 22;
+
+    /// Fold one group in. With `d` the group's `n` bytes, `a` grows by
+    /// `Σ d[i]` and `b` by `n·a + Σ (n − i)·d[i]`; the lanes hold those sums
+    /// by column, `down[j] = Σ d` and `weighted[j] = Σ (ROWS − row)·d`.
+    fn fold(a: u32, b: u32, group: &[u8]) -> (u32, u32) {
+        let mut down = [0_u16; Self::LANES];
+        let mut weighted = [0_u16; Self::LANES];
+        for row in group.chunks_exact(Self::LANES) {
+            for ((d, w), &byte) in down.iter_mut().zip(&mut weighted).zip(row) {
+                *d += u16::from(byte);
+                *w += *d;
+            }
+        }
+        let mut grown = 0;
+        let mut inner = 0;
+        for (j, (&d, &w)) in down.iter().zip(&weighted).enumerate() {
+            grown += u32::from(d);
+            // Byte `j` of a row weighs `j` less than the row's first.
+            inner += Self::LANES as u32 * u32::from(w) - j as u32 * u32::from(d);
+        }
+        (a + grown, b + (Self::LANES * Self::ROWS) as u32 * a + inner)
     }
 
     /// The checksum of everything folded in so far.
@@ -1042,6 +1074,25 @@ mod tests {
         assert_eq!(Adler32::of(b"abc"), 0x024D_0127);
         assert_eq!(Adler32::of(b"123456789"), 0x091E_01DE);
         assert_eq!(Adler32::of(b"Wikipedia"), 0x11E6_0398);
+    }
+
+    #[test]
+    fn adler32_in_lanes_matches_the_definition() {
+        // Groups are 352 bytes and chunks 5552; all 0xFF fills every lane as
+        // far as it goes.
+        let mixed: Vec<u8> = (0..12_000_u32)
+            .map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8)
+            .collect();
+        for data in [mixed, vec![0xFF; 12_000]] {
+            for len in (0..720).chain([5551, 5552, 5553, 5904, 11_104, 12_000]) {
+                let (mut a, mut b) = (1_u32, 0_u32);
+                for &byte in &data[..len] {
+                    a = (a + u32::from(byte)) % 65521;
+                    b = (b + a) % 65521;
+                }
+                assert_eq!(Adler32::of(&data[..len]), b << 16 | a, "{len} bytes");
+            }
+        }
     }
 
     #[test]
