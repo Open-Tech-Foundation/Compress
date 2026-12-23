@@ -44,8 +44,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   also passes the output limit may now report `LimitExceeded` where it
   reported `Malformed`, since output is written before the block's last
   sequence is read.
-- LZ4 and Snappy decode 1.2–3 times as fast, LZ4 faster than `lz4_flex` on
-  every benchmark input: one bounds check per short sequence, and copies of
+- LZ4 and Snappy decode about twice as fast on text, LZ4 faster than
+  `lz4_flex` on every benchmark input. Data that is nearly all long LZ4
+  matches, such as the screenshot, decodes slower than before. The changes: one bounds check per short sequence, and copies of
   fixed sizes into a buffer already there. What they compress to is unchanged.
 - LZW decodes 2–7 times as fast, faster than `weezl` on every benchmark
   input. The table now says where in the output each entry's string is, not

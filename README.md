@@ -81,25 +81,24 @@ streaming, and `no_std`.
 
 `lcet10.txt` (426 KB of text), one thread, i7-8700K. Size, then MB/s
 compressing and decompressing; every decoder in a row decodes the same
-stream. The full tables, across four inputs, are in
+stream. The full tables, across seven inputs, are in
 [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 | Format | **otf-compress** (safe Rust) | C reference | Other Rust |
 | --- | --- | --- | --- |
-| Zstandard, level 3 | 145,814 B · 57 / 286 | libzstd: 141,024 B · 184 / 1,069 | `ruzstd`: decode only · — / 214 |
-| zlib, level 6 | 144,716 B · 17 / 219 | zlib: 144,904 B · 27 / 304 | `miniz_oxide`: 144,914 B · 26 / 374; `zlib-rs`¹: 145,651 B · 60 / 712 |
+| Zstandard, level 3 | 145,749 B · 30 / 297 | libzstd: 141,024 B · 131 / 548 | `ruzstd`: decode only · — / 134 |
+| zlib, level 6 | 144,044 B · 32 / 393 | zlib: 144,904 B · 19 / 215 | `miniz_oxide`: 144,914 B · 20 / 232; `zlib-rs`¹: 145,651 B · 42 / 457 |
 | Brotli, quality 5 | 133,997 B · 32 / 491 | Google: 133,991 B · 39 / 483 | Dropbox (which ours wraps): same as ours |
-| LZW (TIFF) | 218,261 B · 107 / 124 | — | `weezl`: 218,379 B · 65 / 182 |
-| Snappy | 231,733 B · 347 / 473 | — (ours is byte for byte libsnappy 1.2's, portable build) | `snap`¹: 234,661 B · 413 / 1,283 |
-| LZ4, level 1 | 233,213 B · 286 / 1,284 | liblz4: 233,213 B · 444 / 3,585 (the same bytes) | `lz4_flex`: 233,284 B · 324 / 1,967 |
+| LZW (TIFF) | 218,261 B · 92 / 356 | — | `weezl`: 218,379 B · 62 / 173 |
+| Snappy | 231,733 B · 338 / 936 | — (ours is byte for byte libsnappy 1.2's, portable build) | `snap`¹: 234,661 B · 389 / 1253 |
+| LZ4, level 1 | 233,213 B · 282 / 2206 | liblz4: 233,213 B · 456 / 3649 (the same bytes) | `lz4_flex`: 233,284 B · 328 / 2017 |
 
 ¹ `zlib-rs` uses `unsafe` and SIMD, and `snap` uses `unsafe`, which this crate forbids.
 
 Sizes are within a few percent of the references. Among pure-Rust crates,
 our Zstandard decodes fastest and is the only one that encodes above level 1.
-Speed is where the gap is: libzstd decodes 3–5× faster than ours, and the
-safe-Rust `miniz_oxide` decodes deflate about 2× faster and `lz4_flex` LZ4
-about 1.5× faster, which shows ours can improve without `unsafe`. Those are the next things to work on.
+Ours decodes faster than the safe-Rust `miniz_oxide`, `weezl` and `lz4_flex`
+on every benchmark input. libzstd still decodes about 2× faster than ours.
 
 ## Install
 
