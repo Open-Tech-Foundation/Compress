@@ -37,6 +37,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   bits, per lookup, and matches are copied sixteen bytes at a time. One-shot
   decoding writes straight into the buffer it returns. What decodes, and
   the kind of error for what does not, are unchanged.
+- Zstandard decodes about twice as fast. Four Huffman streams are decoded side
+  by side, five symbols per stream for each refill; sequence tables hold each
+  code's base and extra bits; and sequences are decoded in batches and carried
+  out straight into the output with fixed-size copies. A damaged frame that
+  also passes the output limit may now report `LimitExceeded` where it
+  reported `Malformed`, since output is written before the block's last
+  sequence is read.
 - Adler-32 is computed in lanes the compiler can vectorize, over four times
   as fast.
 - The benchmarks also compress images as a PNG encoder hands them to
@@ -47,6 +54,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Zstandard: a Huffman tree with no code of its greatest length, which no
+  encoder writes and libzstd refuses, is now `Malformed`. It was decoded.
 - The libsnappy test compared bytes against whatever libsnappy was
   installed, and failed on CI's Ubuntu 26.04: its libsnappy 1.2.2 is built
   for SSE4.2 and hashes with the CRC32 instruction, so it finds different,

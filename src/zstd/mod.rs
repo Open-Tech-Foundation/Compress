@@ -36,9 +36,10 @@ use alloc::{format, vec::Vec};
 pub use encode::{Encoder, Level, Options, compress, compress_with, compress_with_dictionary};
 
 use crate::checksum::Xxh64;
+use crate::copies::SLACK;
 use crate::{Error, Result};
 use huffman::Table as HuffmanTable;
-use sequences::{Sequence, Tables};
+use sequences::{Failure, Field, Output, Tables};
 
 /// A Zstandard frame's magic number (§3.1.1).
 const MAGIC: u32 = 0xFD2F_B528;
@@ -143,9 +144,9 @@ impl Dictionary {
             entropy: Some(entropy),
             huffman: Some(huffman),
             tables: Tables {
-                literals: Some(literals),
-                offsets: Some(offsets),
-                matches: Some(matches),
+                literals: Some(sequences::Table::new(&literals, Field::Literals)),
+                offsets: Some(sequences::Table::new(&offsets, Field::Offsets)),
+                matches: Some(sequences::Table::new(&matches, Field::Matches)),
             },
             repeats,
         })
@@ -232,8 +233,8 @@ pub struct Decoder {
     /// One-shot mode: keep every frame's output in `history` and return it
     /// from `finish`, rather than copying it out block by block.
     whole: bool,
+    /// The block's literals, kept to reuse the allocation.
     literals: Vec<u8>,
-    sequences: Vec<Sequence>,
 }
 
 impl Decoder {
@@ -253,7 +254,6 @@ impl Decoder {
             frames: 0,
             whole: false,
             literals: Vec::new(),
-            sequences: Vec::new(),
         }
     }
 
@@ -413,8 +413,12 @@ impl Decoder {
                 if size > frame.block_max {
                     return Err(block_too_large(size, frame.block_max));
                 }
-                let body = body.to_vec();
-                self.compressed_block(&body)?;
+                // Out of the way while decoding borrows the rest of `self`.
+                let input = core::mem::take(&mut self.input);
+                let body = input.get(at + 3..at + 3 + body_size).unwrap_or(&[]);
+                let result = self.compressed_block(body);
+                self.input = input;
+                result?;
             }
             _ => return Err(Error::malformed("zstd", "a block has the reserved type")),
         }
@@ -532,6 +536,13 @@ impl Decoder {
             // and keep what has not until `take` collects it.
             self.history.drain(..self.emitted);
             self.emitted = 0;
+        } else if let Some(size) = content_size {
+            // All at once rather than by doubling, but no more than so much
+            // input is likely to need: the header may not be telling the
+            // truth. The limit was checked above.
+            let likely = (self.input.len() - at).saturating_mul(64);
+            let size = usize::try_from(size).unwrap_or(usize::MAX).min(likely);
+            self.history.reserve(size.saturating_add(MAX_BLOCK + SLACK));
         }
         self.frame = Some(Frame {
             window,
@@ -626,103 +637,46 @@ impl Decoder {
         literals.clear();
         let used = literals_section(block, frame, &mut literals)?;
         let rest = block.get(used..).unwrap_or(&[]);
-        let mut sequences = core::mem::take(&mut self.sequences);
-        sequences::decode(rest, &mut frame.tables, &mut sequences)?;
+        literals.resize(literals.len() + SLACK, 0);
+        let (count, stream) = sequences::header(rest, &mut frame.tables)?;
         let dictionary: &[u8] = match (&self.dictionary, frame.use_dictionary) {
-            (Some(d), true) => &d.content,
+            // Out of reach once any of the frame has been dropped.
+            (Some(d), true) if frame.dropped == 0 => &d.content,
             _ => &[],
         };
-        let block_start = self.history.len();
+        let at = self.history.len();
         let room = (self.limit - self.produced).min(frame.block_max);
-        let mut next_literal = 0;
-        for sequence in &sequences {
-            let count = sequence.literals as usize;
-            let Some(run) = literals.get(next_literal..next_literal + count) else {
+        self.history.resize(at + room + SLACK, 0);
+        let output = Output {
+            out: &mut self.history,
+            at,
+            room,
+            start: frame.start,
+            dictionary,
+        };
+        let end = sequences::execute(
+            count,
+            stream,
+            &frame.tables,
+            &mut frame.repeats,
+            &literals,
+            output,
+        );
+        let end = match end {
+            Ok(end) => end,
+            Err(Failure::Other(error)) => return Err(error),
+            Err(Failure::Room) if room < frame.block_max => return Err(over_limit(self.limit)),
+            Err(Failure::Room) => {
                 return Err(Error::malformed(
                     "zstd",
-                    "sequences use more literals than the block has",
+                    "a block decodes to more than its maximum size",
                 ));
-            };
-            self.history.extend_from_slice(run);
-            next_literal += count;
-            let offset =
-                sequences::resolve_offset(sequence.offset, sequence.literals, &mut frame.repeats)?
-                    as usize;
-            let length = sequence.length as usize;
-            if self.history.len() - block_start + length > room {
-                return Err(if room < frame.block_max {
-                    over_limit(self.limit)
-                } else {
-                    Error::malformed("zstd", "a block decodes to more than its maximum size")
-                });
             }
-            copy_match(
-                &mut self.history,
-                frame.start,
-                frame.dropped == 0,
-                dictionary,
-                offset,
-                length,
-            )?;
-        }
-        self.history
-            .extend_from_slice(literals.get(next_literal..).unwrap_or(&[]));
+        };
+        self.history.truncate(end);
         self.literals = literals;
-        self.sequences = sequences;
         Ok(())
     }
-}
-
-/// Copy a match of `length` bytes from `offset` back. The history before
-/// `start` belongs to earlier frames and is out of reach; `dictionary`
-/// lies directly before the frame while `reachable`.
-fn copy_match(
-    history: &mut Vec<u8>,
-    start: usize,
-    reachable: bool,
-    dictionary: &[u8],
-    offset: usize,
-    mut length: usize,
-) -> Result<()> {
-    let held = history.len() - start;
-    if offset > held {
-        let back = offset - held;
-        if !reachable || back > dictionary.len() {
-            return Err(Error::malformed(
-                "zstd",
-                format!("a match reaches {offset} bytes back, before the data"),
-            ));
-        }
-        let from = dictionary.len() - back;
-        let take = length.min(back);
-        history.extend_from_slice(dictionary.get(from..from + take).unwrap_or(&[]));
-        length -= take;
-        if length == 0 {
-            return Ok(());
-        }
-        // The rest continues into this frame's output, from its start.
-        let source = start;
-        return copy_overlapping(history, source, length);
-    }
-    let source = history.len() - offset;
-    copy_overlapping(history, source, length)
-}
-
-/// Append `length` bytes copied from `source`, which may overlap what is
-/// being appended (a run repeats its last `history.len() - source` bytes).
-fn copy_overlapping(history: &mut Vec<u8>, source: usize, mut length: usize) -> Result<()> {
-    if history.len() == source {
-        return Err(Error::malformed("zstd", "a match has offset zero"));
-    }
-    history.reserve(length);
-    let mut from = source;
-    while length > 0 {
-        let take = length.min(history.len() - from);
-        history.extend_from_within(from..from + take);
-        from += take;
-        length -= take;
-    }
-    Ok(())
 }
 
 /// Decode a block's literals section (§3.1.1.3.1); returns its size.
