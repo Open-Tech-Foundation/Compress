@@ -1,5 +1,7 @@
 //! Shared inputs for the conformance tests and benchmarks.
 
+pub mod images;
+
 /// A deterministic generator, so a failure names an input that reproduces.
 pub struct Rng(u64);
 

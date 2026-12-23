@@ -11,6 +11,9 @@ set -euo pipefail
 
 here="$(cd "$(dirname "$0")" && pwd)"
 
+# The URL of a file: its name under the base, unless `urls` names another.
+declare -A urls=()
+
 fetch() { # format base-url
     local format="$1" base="$2" manifest="$here/vectors/$1.sha256"
     local dir="$here/vectors/$format"
@@ -19,7 +22,7 @@ fetch() { # format base-url
         [ -z "$name" ] && continue
         if [ ! -f "$dir/$name" ] || ! echo "$sum  $dir/$name" | sha256sum -c --status; then
             mkdir -p "$(dirname "$dir/$name")"
-            curl -sSfL "$base/$name" -o "$dir/$name.part"
+            curl -sSfL "${urls[$format/$name]:-$base/$name}" -o "$dir/$name.part"
             mv "$dir/$name.part" "$dir/$name"
         fi
     done < "$manifest"
@@ -33,3 +36,11 @@ fetch brotli "https://raw.githubusercontent.com/google/brotli/v1.2.0/tests/testd
 # Zstandard's golden files (BSD): golden-decompression must decode,
 # golden-decompression-errors must be rejected, golden-dictionaries must load.
 fetch zstd "https://raw.githubusercontent.com/facebook/zstd/v1.5.7/tests"
+
+# Images whose PNG-filtered rows the benchmarks compress: this organisation's
+# own 1200x630 social card, a photograph (kodim23 of the Kodak set, released
+# for unrestricted use), and the Helix editor's screenshot (MPL-2.0).
+urls[images/card.png]="https://raw.githubusercontent.com/Open-Tech-Foundation/website/0d42cd31f5a52986eec640cc3bd8d80cc1281e8c/public/og.png"
+urls[images/photo.png]="https://r0k.us/graphics/kodak/kodak/kodim23.png"
+urls[images/screenshot.png]="https://raw.githubusercontent.com/helix-editor/helix/25.01/screenshot.png"
+fetch images ""

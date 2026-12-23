@@ -3,8 +3,11 @@
 //!
 //!   cargo run --release --manifest-path conformance/Cargo.toml --bin bench
 //!
+//! Arguments name the sections to run (`-- zlib lz4`); none runs them all.
+//!
 //! Inputs are the classic corpus files shipped with Google's Brotli test
-//! vectors (fetch them first with `conformance/fetch-vectors.sh`).
+//! vectors, and three images as a PNG encoder hands them to deflate: RGBA
+//! rows, each filtered (fetch them first with `conformance/fetch-vectors.sh`).
 //!
 //! Each row says what kind of implementation it is: C, safe Rust (no
 //! `unsafe`, as this crate), or Rust that uses `unsafe` and perhaps explicit
@@ -108,9 +111,43 @@ fn header(title: &str, note: &str) {
     println!("|---|---|---|---|---|---|---|");
 }
 
+/// Ours beside `miniz_oxide` at every level, one row per level: sizes and
+/// encoding speeds.
+fn every_level(inputs: &[(String, Vec<u8>)]) {
+    println!("\n### zlib, every level\n");
+    println!(
+        "Encoding only, ours beside `miniz_oxide`: the levels the table above leaves out too.\n"
+    );
+    println!(
+        "| Input | Level | Size | `miniz_oxide` size | Encode MB/s | `miniz_oxide` encode MB/s |"
+    );
+    println!("|---|---|---|---|---|---|");
+    for (name, data) in inputs {
+        for level in 1..=9_u8 {
+            let ours = || zlib::compress(data, Level::new(level).unwrap()).unwrap();
+            let theirs = || miniz_oxide::deflate::compress_to_vec_zlib(data, level);
+            let (size, their_size) = (ours().len(), theirs().len());
+            let time = median(|| {
+                black_box(ours());
+            });
+            let their_time = median(|| {
+                black_box(theirs());
+            });
+            println!(
+                "| {name} | {level} | {size} | {their_size} | {} | {} |",
+                mbps(data.len(), time),
+                mbps(data.len(), their_time)
+            );
+        }
+    }
+}
+
 fn main() {
+    let sections: Vec<String> = std::env::args().skip(1).collect();
+    let wanted = |name: &str| sections.is_empty() || sections.iter().any(|s| s == name);
+
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("vectors/brotli");
-    let inputs: Vec<(String, Vec<u8>)> =
+    let texts: Vec<(String, Vec<u8>)> =
         ["alice29.txt", "lcet10.txt", "plrabn12.txt", "mapsdatazrh"]
             .iter()
             .map(|name| {
@@ -119,9 +156,39 @@ fn main() {
                 (format!("{name} ({} KB)", data.len() / 1000), data)
             })
             .collect();
+    let mut inputs = texts.clone();
+    for name in ["card", "photo", "screenshot"] {
+        let rows = otf_compress_conformance::images::filtered_rgba(name);
+        inputs.push((format!("{name}, PNG rows ({} KB)", rows.len() / 1000), rows));
+    }
+    if wanted("zlib") {
+        bench_zlib(&inputs);
+    }
+    if wanted("levels") {
+        every_level(&inputs);
+    }
+    if wanted("zstd") {
+        bench_zstd(&inputs);
+    }
+    if wanted("brotli") {
+        // The texts only: ours is Dropbox's code, which the images would
+        // time for many minutes at quality 11 to say nothing about ours.
+        bench_brotli(&texts);
+    }
+    if wanted("snappy") {
+        bench_snappy(&inputs);
+    }
+    if wanted("lz4") {
+        bench_lz4(&inputs);
+    }
+    if wanted("lzw") {
+        bench_lzw(&inputs);
+    }
+}
 
+fn bench_zlib(inputs: &[(String, Vec<u8>)]) {
     header("zlib", "Decoders decode C zlib's stream at each level.");
-    for (name, data) in &inputs {
+    for (name, data) in inputs {
         let n = data.len();
         for level in [1_u8, 6, 9] {
             let contenders = [
@@ -188,13 +255,15 @@ fn main() {
             compare(name, data, &format!("level {level}"), 0, &contenders);
         }
     }
+}
 
+fn bench_zstd(inputs: &[(String, Vec<u8>)]) {
     header(
         "Zstandard",
         "Decoders decode libzstd's stream at each level. `ruzstd`'s encoder implements only its \
          fastest level (about zstd's level 1), so it has no encoding figures at other levels.",
     );
-    for (name, data) in &inputs {
+    for (name, data) in inputs {
         let n = data.len();
         for level in [1_i32, 3, 9, 19] {
             let contenders = [
@@ -239,13 +308,15 @@ fn main() {
             compare(name, data, &format!("level {level}"), 0, &contenders);
         }
     }
+}
 
+fn bench_brotli(inputs: &[(String, Vec<u8>)]) {
     header(
         "Brotli",
         "Decoders decode Google's C Brotli stream at each quality (window 22). Ours wraps Dropbox's \
          Rust port, so those two rows are a check that the wrapper costs nothing.",
     );
-    for (name, data) in &inputs {
+    for (name, data) in inputs {
         let n = data.len();
         for quality in [5_u8, 11] {
             let contenders = [
@@ -313,13 +384,15 @@ fn main() {
             compare(name, data, &format!("quality {quality}"), 0, &contenders);
         }
     }
+}
 
+fn bench_snappy(inputs: &[(String, Vec<u8>)]) {
     header(
         "Snappy (raw)",
         "Decoders decode our stream, which is byte for byte libsnappy's (C++), as \
          `tests/reference_snappy.rs` checks; `snap` is the main Rust implementation.",
     );
-    for (name, data) in &inputs {
+    for (name, data) in inputs {
         let n = data.len();
         let contenders = [
             Contender {
@@ -339,7 +412,9 @@ fn main() {
         ];
         compare(name, data, "—", 0, &contenders);
     }
+}
 
+fn bench_lz4(inputs: &[(String, Vec<u8>)]) {
     header(
         "LZ4 (block)",
         "Decoders decode our block. At level 1 it is byte for byte liblz4's \
@@ -348,7 +423,7 @@ fn main() {
          the `lz4` crate); `lz4_flex` is the main Rust implementation, in its \
          default safe mode, which has one level.",
     );
-    for (name, data) in &inputs {
+    for (name, data) in inputs {
         let n = data.len();
         for level in [1_u8, 9, 12] {
             let ours = lz4::Level::new(level).unwrap();
@@ -387,12 +462,14 @@ fn main() {
             compare(name, data, &format!("level {level}"), 0, &contenders);
         }
     }
+}
 
+fn bench_lzw(inputs: &[(String, Vec<u8>)]) {
     header(
         "LZW (TIFF dialect)",
         "No common C library offers LZW on its own; decoders decode `weezl`'s stream.",
     );
-    for (name, data) in &inputs {
+    for (name, data) in inputs {
         let n = data.len();
         let contenders = [
             Contender {

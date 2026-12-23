@@ -19,6 +19,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Brotli already refuses trailing input. Tested in `tests/exact_streams.rs`
   and fuzzed by the new `exact_streams` target.
 
+### Changed
+
+- The benchmarks also compress images as a PNG encoder hands them to
+  deflate, filtered RGBA rows: a 1200×630 card, a photograph and a
+  screenshot, pinned by hash in `conformance/vectors/images.sha256`. `bench`
+  takes the sections to run as arguments, and a new one, `levels`, sets
+  every zlib level beside `miniz_oxide`.
+
 ### Fixed
 
 - The libsnappy test compared bytes against whatever libsnappy was
