@@ -8,8 +8,10 @@
 //! # Ok::<(), otf_compress::Error>(())
 //! ```
 
+mod blocks;
 pub(crate) mod encode;
 pub(crate) mod inflate;
+mod lz77;
 mod stream;
 
 use alloc::vec::Vec;

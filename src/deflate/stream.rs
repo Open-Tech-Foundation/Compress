@@ -3,10 +3,9 @@
 
 use alloc::{format, vec::Vec};
 
-use super::encode::{
-    BLOCK_SYMBOLS, BitWriter, Block, LOOKAHEAD, Level, MAX_STORED, Parser, Token, WINDOW,
-    write_block,
-};
+use super::blocks::Blocks;
+use super::encode::{BitWriter, Level, MAX_STORED};
+use super::lz77::{LOOKAHEAD, Parser, WINDOW};
 use crate::{Error, Result};
 
 /// How a [`Encoder::flush`] ends the output so far.
@@ -29,16 +28,7 @@ pub enum Flush {
 const PIECE: usize = 64 * 1024;
 /// Drop history from the front of the buffer once this much is droppable,
 /// so the cost of rebasing the matcher is spread over many bytes.
-const SLIDE: usize = 4 * WINDOW;
-/// The most input a block can cover and still be cheapest stored. A block
-/// has at most [`BLOCK_SYMBOLS`] symbols, and with the fixed code none costs
-/// more than 31 bits (an 8-bit length code, 5 extra bits, a 5-bit distance
-/// code and 13 extra bits), so the fixed form costs under 16,385 × 31 + 10 =
-/// 507,945 bits. Stored costs 8 bits a byte, which is more past 63,494
-/// bytes. So a block's input past this need not be kept: write_block will
-/// not choose to store it.
-const STORABLE: usize = 64 * 1024;
-
+const SLIDE: usize = 2 * WINDOW;
 /// An incremental raw deflate (RFC 1951) compressor.
 ///
 /// With no flushes its output is byte for byte what [`super::compress`]
@@ -71,10 +61,7 @@ pub struct Encoder {
     /// Level 0: where in `buffer` the bytes not yet stored start.
     block_start: usize,
     /// Parsed symbols not yet written.
-    tokens: Vec<Token>,
-    /// The input `tokens` cover, which ends at the parser's position. Its
-    /// start may have been dropped from `buffer` once past [`STORABLE`].
-    pending: usize,
+    blocks: Blocks,
     writer: BitWriter,
     finished: bool,
 }
@@ -121,8 +108,7 @@ impl Encoder {
             parser: (level != Level::NONE).then(|| Parser::new(level, window)),
             buffer: Vec::new(),
             block_start: 0,
-            tokens: Vec::new(),
-            pending: 0,
+            blocks: Blocks::new(),
             writer: BitWriter::default(),
             finished: false,
         }
@@ -154,9 +140,9 @@ impl Encoder {
         self.check_open()?;
         self.compress(true)?;
         if let Some(at) = self.parser.as_ref().map(|p| p.at) {
-            if !self.tokens.is_empty() {
-                let count = self.tokens.len();
-                self.block(at, count, false)?;
+            if !self.blocks.is_empty() {
+                self.blocks
+                    .finish(at, &self.buffer, &mut self.writer, false)?;
             }
         } else if self.block_start < self.buffer.len() {
             let rest = self.buffer.get(self.block_start..).unwrap_or(&[]);
@@ -170,7 +156,7 @@ impl Encoder {
         if mode == Flush::Full {
             self.buffer.clear();
             self.block_start = 0;
-            self.pending = 0;
+            self.blocks = Blocks::new();
             self.parser = (self.level != Level::NONE).then(|| Parser::new(self.level, self.window));
         }
         Ok(self.take())
@@ -187,8 +173,8 @@ impl Encoder {
         // What is left goes out as the last block, empty or not.
         match self.parser.as_ref().map(|p| p.at) {
             Some(at) => {
-                let count = self.tokens.len();
-                self.block(at, count, true)?;
+                self.blocks
+                    .finish(at, &self.buffer, &mut self.writer, true)?;
             }
             None => {
                 let rest = self.buffer.get(self.block_start..).unwrap_or(&[]);
@@ -218,7 +204,7 @@ impl Encoder {
     /// stopping short of it by the lookahead; at most one block's worth is
     /// then left pending, for the caller to write.
     fn compress(&mut self, all: bool) -> Result<()> {
-        let Some(mut parser) = self.parser.take() else {
+        let Some(parser) = &mut self.parser else {
             while self.buffer.len() - self.block_start > MAX_STORED {
                 let at = self.block_start;
                 let block = self.buffer.get(at..at + MAX_STORED).unwrap_or(&[]);
@@ -232,58 +218,16 @@ impl Encoder {
         } else {
             self.buffer.len().saturating_sub(LOOKAHEAD)
         };
-        let result = loop {
-            let from = parser.at;
-            parser.run(&self.buffer, end, &mut self.tokens, BLOCK_SYMBOLS + 1);
-            self.pending += parser.at - from;
-            if self.tokens.len() <= BLOCK_SYMBOLS {
-                break Ok(());
-            }
-            if let Err(e) = self.block(parser.at, BLOCK_SYMBOLS, false) {
-                break Err(e);
-            }
-        };
-        self.parser = Some(parser);
-        result
-    }
-
-    /// Write the first `count` pending symbols as a block; `at` is the
-    /// parser's position, where the pending input ends.
-    fn block(&mut self, at: usize, count: usize, last: bool) -> Result<()> {
-        let tokens = self.tokens.get(..count).unwrap_or(&[]);
-        let covered: usize = tokens.iter().map(|t| t.covers()).sum();
-        // Empty when the block's input was dropped as too long to store.
-        let bytes = at
-            .checked_sub(self.pending)
-            .and_then(|start| self.buffer.get(start..start + covered))
-            .unwrap_or(&[]);
-        write_block(
-            &mut self.writer,
-            &Block {
-                tokens,
-                bytes,
-                last,
-            },
-        )?;
-        self.pending -= covered;
-        self.tokens.drain(..count);
-        Ok(())
+        self.blocks.run(parser, &self.buffer, end, &mut self.writer)
     }
 
     /// Drop history no longer needed from the front of the buffer: what is
-    /// behind the window, and the pending input once it is too long to
-    /// store. What a block left pending after a full one covers is the last
-    /// parse step's, at most 513 bytes, inside the window, so it is kept.
+    /// behind the window, and the input of blocks written or too long to
+    /// store.
     fn slide(&mut self) {
         let keep_from = match &self.parser {
             None => self.block_start,
-            Some(parser) => {
-                let behind = parser.at.saturating_sub(WINDOW);
-                match parser.at.checked_sub(self.pending) {
-                    Some(start) if self.pending <= STORABLE => start.min(behind),
-                    _ => behind,
-                }
-            }
+            Some(parser) => self.blocks.needs(parser.at),
         };
         // A multiple of the window, so the matcher's ring stays aligned.
         let by = keep_from / WINDOW * WINDOW;
@@ -292,7 +236,10 @@ impl Encoder {
         }
         self.buffer.drain(..by);
         match &mut self.parser {
-            Some(parser) => parser.rebase(by),
+            Some(parser) => {
+                parser.rebase(by);
+                self.blocks.rebase(by);
+            }
             None => self.block_start -= by,
         }
     }
@@ -427,7 +374,7 @@ mod tests {
     #[test]
     fn whole_input_in_one_push_equals_one_shot() {
         for data in corpus() {
-            for level in [Level::NONE, Level::FAST, Level::DEFAULT] {
+            for level in (0..=9).map(|l| Level::new(l).unwrap()) {
                 let mut encoder = Encoder::new(level);
                 let mut out = encoder.push(&data).unwrap();
                 out.extend(encoder.finish().unwrap());
@@ -507,14 +454,7 @@ mod tests {
             let mut parser = Parser::new(Level::BEST, 1 << bits);
             let mut tokens = Vec::new();
             parser.run(&data, data.len(), &mut tokens, usize::MAX);
-            let farthest = tokens
-                .iter()
-                .filter_map(|t| match *t {
-                    Token::Match { distance, .. } => Some(usize::from(distance)),
-                    Token::Literal(_) => None,
-                })
-                .max()
-                .unwrap();
+            let farthest = tokens.iter().map(|t| t.distance()).max().unwrap();
             assert!(farthest < 1 << bits, "{bits} bits: distance {farthest}");
 
             let mut encoder = Encoder::with_window_bits(Level::BEST, bits).unwrap();

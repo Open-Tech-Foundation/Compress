@@ -21,6 +21,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Deflate, zlib and gzip compress 1.5–4 times as fast at every level, and
+  smaller at every level on every benchmark input. Levels 1 and 2 look at two
+  candidates per position and skip most of the inside of flat image rows;
+  levels 3 to 9 follow chains of four-byte matches, waiting for a better one
+  as before. A block now ends where the statistics of the data change, from
+  4K to 36K symbols, rather than every 16K. **The bytes differ from 0.3's**;
+  what they decode to does not.
+- Huffman code lengths come from Huffman's algorithm, and package-merge runs
+  only when that passes the length limit. The codes cost the same.
 - Deflate, zlib and gzip decode 2–3 times as fast, faster than
   `miniz_oxide` on every benchmark input. Away from the ends of the input
   and output, several symbols are decoded per 64-bit refill, through tables
