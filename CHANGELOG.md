@@ -44,6 +44,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   also passes the output limit may now report `LimitExceeded` where it
   reported `Malformed`, since output is written before the block's last
   sequence is read.
+- LZ4 and Snappy decode 1.2–3 times as fast, LZ4 faster than `lz4_flex` on
+  every benchmark input: one bounds check per short sequence, and copies of
+  fixed sizes into a buffer already there. What they compress to is unchanged.
 - Adler-32 is computed in lanes the compiler can vectorize, over four times
   as fast.
 - The benchmarks also compress images as a PNG encoder hands them to

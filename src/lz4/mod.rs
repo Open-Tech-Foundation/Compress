@@ -22,23 +22,26 @@
 
 pub mod frame;
 
-use alloc::{format, vec::Vec};
+use alloc::{format, vec, vec::Vec};
 
+use crate::copies::{SLACK, copy_wide};
 use crate::{Error, Result};
 
 const FORMAT: &str = "lz4";
 
 /// The shortest match the format can express.
 const MIN_MATCH: usize = 4;
+/// The most a block expands: a byte of a match's length stands for 255.
+const MAX_EXPANSION: usize = 255;
+/// The longest match a token states without length bytes.
+const SHORT_MATCH: usize = 14 + MIN_MATCH;
 /// The last five bytes of a block are always literals.
 const LAST_LITERALS: usize = 5;
 /// A match starts at least twelve bytes before the end of the block.
 const MF_LIMIT: usize = 12;
 /// The farthest back a match can reach.
 const MAX_DISTANCE: usize = 65_535;
-/// The decoder's fixed copy width for short literals (and, plus two, for
-/// short matches: a token's 4-bit field gives matches of up to 18).
-const WIDE: usize = 16;
+
 /// The largest input liblz4 compresses as one block.
 const MAX_INPUT: usize = 0x7E00_0000;
 
@@ -143,15 +146,44 @@ fn decode_block(
     max: usize,
     over: impl Fn() -> Error,
 ) -> Result<()> {
-    let end = out.len().saturating_add(max);
-    // Room for the output, and for the fixed-size copies below to run past
-    // it before being trimmed.
-    out.reserve(
-        max.min(data.len().saturating_mul(255))
-            .saturating_add(2 * WIDE),
-    );
+    let start = out.len();
+    let most = max.min(data.len().saturating_mul(MAX_EXPANSION));
+    // The output is written into bytes already there. All it can need at
+    // once if that is no great deal more than the input, or else as it turns
+    // out to be needed, so that a few bytes cannot claim the whole limit.
+    let room = most.min(data.len().saturating_mul(4).saturating_add(1 << 12));
+    grow(out, start.saturating_add(room));
+    let mut to = start;
+    let end = start.saturating_add(max);
+    let result = decode_sequences(data, out, &mut to, floor, end, over);
+    out.truncate(to);
+    result
+}
+
+/// Make `out` hold `end` bytes and the slack the wide copies need.
+fn grow(out: &mut Vec<u8>, end: usize) {
+    let len = end.saturating_add(SLACK);
+    if out.is_empty() {
+        // Zeroed by the system, page by page as they are written to.
+        *out = vec![0; len];
+    } else if out.len() < len {
+        out.resize(len, 0);
+    }
+}
+
+/// [`decode_block`]'s loop: writes from `to`, and up to `end` at most, into
+/// `out`, which grows as needed.
+fn decode_sequences(
+    data: &[u8],
+    out: &mut Vec<u8>,
+    to: &mut usize,
+    floor: usize,
+    end: usize,
+    over: impl Fn() -> Error,
+) -> Result<()> {
     let mut at = 0;
     loop {
+        (at, *to) = decode_fast(data, out, at, *to, floor, end);
         let Some(&token) = data.get(at) else {
             return Err(Error::truncated(
                 FORMAT,
@@ -163,19 +195,14 @@ fn decode_block(
         let Some(bytes) = data.get(at..at.saturating_add(literals)) else {
             return Err(Error::truncated(FORMAT, "literals are cut short"));
         };
-        if out.len() + literals > end {
+        if literals > end - *to {
             return Err(over());
         }
-        // Most literal runs are short: copy a fixed width and trim, which
-        // compiles to a few wide moves rather than a call to `memcpy`.
-        match data.get(at..at + WIDE) {
-            Some(wide) if literals <= WIDE => {
-                let to = out.len() + literals;
-                out.extend_from_slice(wide);
-                out.truncate(to);
-            }
-            _ => out.extend_from_slice(bytes),
+        reserve(out, *to + literals, end);
+        if let Some(slot) = out.get_mut(*to..*to + literals) {
+            slot.copy_from_slice(bytes);
         }
+        *to += literals;
         at += literals;
         if at == data.len() {
             // The last sequence: literals only.
@@ -186,7 +213,7 @@ fn decode_block(
         };
         at += 2;
         let offset = usize::from(u16::from_le_bytes([low, high]));
-        let reach = out.len() - floor;
+        let reach = *to - floor;
         if offset == 0 || offset > reach {
             return Err(Error::malformed(
                 FORMAT,
@@ -194,21 +221,154 @@ fn decode_block(
             ));
         }
         let matched = length(data, &mut at, usize::from(token & 15))? + MIN_MATCH;
-        if out.len() + matched > end {
+        if matched > end - *to {
             return Err(over());
         }
-        if matched <= WIDE + 2 && offset >= WIDE + 2 {
-            // Likewise for short matches that do not overlap the copy.
-            let (from, to) = (out.len() - offset, out.len() + matched);
-            out.extend_from_within(from..from + WIDE + 2);
-            out.truncate(to);
-        } else {
-            copy_back(out, offset, matched);
-        }
+        reserve(out, *to + matched, end);
+        copy_wide(out, *to - offset, *to, matched);
+        *to += matched;
     }
 }
 
+/// Make `out` hold `need` bytes and the slack, at least doubling it if it
+/// has to grow, but not past `end`.
+fn reserve(out: &mut Vec<u8>, need: usize, end: usize) {
+    if out.len() < need + SLACK {
+        grow(out, need.max(out.len() * 2).min(end));
+    }
+}
+
+/// Decode sequences while neither the input nor `out` is near its end and
+/// nothing is wrong; the caller sees to the sequence that stops it. Takes and
+/// returns the positions in the input and the output.
+#[inline(never)]
+fn decode_fast(
+    data: &[u8],
+    out: &mut [u8],
+    mut at: usize,
+    mut to: usize,
+    floor: usize,
+    end: usize,
+) -> (usize, usize) {
+    let end = end.min(out.len());
+    let out = out.get_mut(..end).unwrap_or(&mut []);
+    // A token, fourteen literals and an offset, within one load.
+    while let Some(head) = data.get(at..).and_then(|d| d.first_chunk::<17>()) {
+        let &[token, ref bytes @ ..] = head;
+        let literals = usize::from(token >> 4);
+        let matched = usize::from(token & 15) + MIN_MATCH;
+        if literals < 15 && matched <= SHORT_MATCH {
+            // All that such a sequence can produce: one check for its room
+            // and for both its writes.
+            let Some(window) = short_window(out, to) else {
+                break;
+            };
+            if let Some(slot) = window.first_chunk_mut() {
+                *slot = *bytes;
+            }
+            let from = to + literals;
+            let (Some(&low), Some(&high)) = (bytes.get(literals), bytes.get(literals + 1)) else {
+                break;
+            };
+            let offset = usize::from(u16::from_le_bytes([low, high]));
+            if offset.wrapping_sub(1) >= from - floor {
+                break;
+            }
+            // Always eighteen bytes, rather than a branch on how many, if
+            // the two places are as far apart.
+            if offset >= SHORT_MATCH {
+                let source = out.get(from - offset..).and_then(|o| o.first_chunk());
+                let Some(&source) = source else {
+                    break;
+                };
+                let source: [u8; SHORT_MATCH] = source;
+                let slot = short_window(out, to)
+                    .and_then(|w| w.get_mut(literals..literals + SHORT_MATCH))
+                    .and_then(|w| w.first_chunk_mut());
+                if let Some(slot) = slot {
+                    *slot = source;
+                }
+            } else {
+                // Within the window but for the slack, which may be past
+                // `out`.
+                if to + SHORT_SEQUENCE + SLACK > out.len() {
+                    break;
+                }
+                copy_wide(out, from - offset, from, matched);
+            }
+            at += 1 + literals + 2;
+            to = from + matched;
+        } else {
+            let end = end.saturating_sub(SLACK);
+            let Some(next) = decode_long(data, out, (at, to), floor, end) else {
+                break;
+            };
+            (at, to) = next;
+        }
+    }
+    (at, to)
+}
+
+/// The most a sequence without length bytes produces.
+const SHORT_SEQUENCE: usize = 14 + SHORT_MATCH;
+
+/// Where a sequence without length bytes writes.
+#[inline(always)]
+fn short_window(out: &mut [u8], to: usize) -> Option<&mut [u8; SHORT_SEQUENCE]> {
+    out.get_mut(to..)?.first_chunk_mut()
+}
+
+/// [`decode_fast`]'s sequences with length bytes: decode the one at the
+/// positions given, and return those after it, or `None` if it is not to be
+/// decoded here.
+#[inline(always)]
+fn decode_long(
+    data: &[u8],
+    out: &mut [u8],
+    (mut at, to): (usize, usize),
+    floor: usize,
+    end: usize,
+) -> Option<(usize, usize)> {
+    let token = *data.get(at)?;
+    at += 1;
+    let literals = length(data, &mut at, usize::from(token >> 4)).ok()?;
+    if literals > end.checked_sub(to)? {
+        return None;
+    }
+    if let (true, Some(run), Some(slot)) = (
+        literals <= SLACK,
+        data.get(at..).and_then(|d| d.first_chunk::<SLACK>()),
+        out.get_mut(to..).and_then(|o| o.first_chunk_mut()),
+    ) {
+        *slot = *run;
+    } else {
+        let run = data.get(at..at.saturating_add(literals))?;
+        out.get_mut(to..to + literals)?.copy_from_slice(run);
+    }
+    at += literals;
+    let from = to + literals;
+    let offset = usize::from(u16::from_le_bytes(*data.get(at..)?.first_chunk()?));
+    at += 2;
+    if offset.wrapping_sub(1) >= from - floor {
+        return None;
+    }
+    let matched = length(data, &mut at, usize::from(token & 15)).ok()? + MIN_MATCH;
+    if matched > end - from {
+        return None;
+    }
+    if offset < matched {
+        copy_wide(out, from - offset, from, matched);
+    } else if matched <= SLACK {
+        let source = out.get(from - offset..)?.first_chunk::<SLACK>().copied()?;
+        *out.get_mut(from..)?.first_chunk_mut()? = source;
+    } else {
+        out.copy_within(from - offset..from - offset + matched, from);
+    }
+    Some((at, from + matched))
+}
+
 /// A length from its 4-bit `field`, adding the bytes that follow a 15.
+#[inline]
 fn length(data: &[u8], at: &mut usize, field: usize) -> Result<usize> {
     let mut length = field;
     if field == 15 {
@@ -224,22 +384,6 @@ fn length(data: &[u8], at: &mut usize, field: usize) -> Result<usize> {
         }
     }
     Ok(length)
-}
-
-/// Append `length` bytes copied from `offset` back, which may overlap what
-/// is being appended.
-fn copy_back(out: &mut Vec<u8>, offset: usize, length: usize) {
-    let from = out.len() - offset;
-    if offset >= length {
-        out.extend_from_within(from..from + length);
-    } else {
-        let mut left = length;
-        while left > 0 {
-            let n = left.min(out.len() - from);
-            out.extend_from_within(from..from + n);
-            left -= n;
-        }
-    }
 }
 
 /// Compress `data` into one block at `level`.
@@ -709,6 +853,66 @@ pub(crate) mod tests {
             noise(65_547, 4),
             mixed,
         ]
+    }
+
+    /// Every output size at which the fast loop may stop, for sequences of
+    /// each kind: where it hands over must not show.
+    #[test]
+    fn the_last_sequences_decode_wherever_the_output_ends() {
+        for lead in 0..100_usize {
+            for (literals, matched, offset) in [
+                (0, 19, 1),
+                (0, 70, 3),
+                (3, 4, 2),
+                (14, 18, 17),
+                (15, 19, 40),
+                (40, 300, 33),
+            ] {
+                let mut block = Vec::new();
+                let mut plain = Vec::new();
+                let mut sequence = |literals: usize, matched: usize, offset: usize| {
+                    let start = plain.len() as u8;
+                    let token = literals.min(15) << 4 | (matched - MIN_MATCH).min(15);
+                    block.push(token as u8);
+                    let extend = |block: &mut Vec<u8>, mut left: usize| {
+                        while left >= 255 {
+                            block.push(255);
+                            left -= 255;
+                        }
+                        block.push(left as u8);
+                    };
+                    if literals >= 15 {
+                        extend(&mut block, literals - 15);
+                    }
+                    for i in 0..literals {
+                        block.push(start.wrapping_add((i * 7) as u8));
+                        plain.push(start.wrapping_add((i * 7) as u8));
+                    }
+                    block.extend_from_slice(&(offset as u16).to_le_bytes());
+                    if matched - MIN_MATCH >= 15 {
+                        extend(&mut block, matched - MIN_MATCH - 15);
+                    }
+                    for _ in 0..matched {
+                        plain.push(plain[plain.len() - offset]);
+                    }
+                };
+                sequence(50 + lead, 4, 7);
+                for _ in 0..3 {
+                    sequence(literals, matched, offset);
+                }
+                // The last sequence: five literals.
+                block.push(5 << 4);
+                block.extend_from_slice(b"final");
+                plain.extend_from_slice(b"final");
+                for limit in [plain.len(), plain.len() + 1, plain.len() + 40, 1 << 20] {
+                    assert_eq!(decompress(&block, limit).unwrap(), plain);
+                }
+                for limit in plain.len().saturating_sub(100)..plain.len() {
+                    let error = decompress(&block, limit).unwrap_err();
+                    assert_eq!(error.kind(), crate::ErrorKind::LimitExceeded, "at {limit}");
+                }
+            }
+        }
     }
 
     #[test]
