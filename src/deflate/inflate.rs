@@ -148,18 +148,18 @@ impl BitReader {
         }
     }
 
-    /// Take back every unconsumed byte, including whole bytes that were
-    /// pulled into the bit buffer but never used.
-    ///
-    /// Whole bytes in `bits` are real input; a partial byte is the padding
-    /// that ends a DEFLATE stream. Forgetting the former is how a trailer
-    /// comes to look one byte short.
     /// How many whole bytes [`BitReader::drain_unconsumed`] would return.
     #[cfg_attr(not(feature = "gzip"), allow(dead_code, reason = "used by gzip"))]
     fn unconsumed_len(&self) -> usize {
         self.data.len().saturating_sub(self.position) + (self.count / 8) as usize
     }
 
+    /// Take back every unconsumed byte, including whole bytes that were
+    /// pulled into the bit buffer but never used.
+    ///
+    /// Whole bytes in `bits` are real input; a partial byte is the padding
+    /// that ends a DEFLATE stream. Forgetting the former is how a trailer
+    /// comes to look one byte short.
     fn drain_unconsumed(&mut self) -> Vec<u8> {
         // Realign first. Mid-byte, `bits` holds the tail of a partially read
         // byte in its low positions, so popping eight bits from the low end
@@ -283,8 +283,9 @@ const LENGTHS_BITS: u32 = 7;
 
 /// Cells in a table, its subtables included: a power of two, so a masked
 /// index needs no bounds check. A subtable is no larger than the codes in it
-/// call for, so 288 codes need at most 2,342 cells with an 11-bit root, and
-/// 32 codes at most 594 with a 9-bit one; [`build`] refuses to pass the end.
+/// call for. The most that takes, by zlib's `enough` program, is 2,342 cells
+/// for 288 codes with an 11-bit root and 594 for 32 with a 9-bit one;
+/// [`build`] refuses to pass the end whatever the count.
 const LITERAL_CELLS: usize = 4096;
 const DISTANCE_CELLS: usize = 1024;
 

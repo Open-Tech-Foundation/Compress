@@ -283,7 +283,8 @@ mod tests {
     use alloc::vec;
 
     /// Inputs that cross every boundary the encoder has: stored blocks,
-    /// 16K-symbol blocks, the lookahead, and several slides of the buffer.
+    /// blocks of every length, the lookahead, and several slides of the
+    /// buffer.
     fn corpus() -> Vec<Vec<u8>> {
         let mut seed = 0x1234_5678_u32;
         let mut noise = |len: usize, alphabet: u32| -> Vec<u8> {
@@ -495,8 +496,8 @@ mod tests {
                 encoder.push(&chunk).unwrap();
                 most = most.max(encoder.buffer.capacity());
             }
-            // Window, slide slack, a piece, and the bytes of one block of
-            // literals (16K) or matches: well under 1 MiB on this input.
+            // Window, slide slack, a piece, and the bytes of one block, which
+            // are limited too: well under 1 MiB.
             assert!(most < 1 << 20, "{level:?}: buffer grew to {most}");
         }
     }
