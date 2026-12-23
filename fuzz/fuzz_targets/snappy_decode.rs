@@ -4,22 +4,52 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
+use otf_compress::ErrorKind;
 use otf_compress::snappy::{self, frame, xerial};
+use otf_compress_fuzz::{made, record};
 
 const LIMIT: usize = 1 << 20;
 
-fuzz_target!(|data: &[u8]| {
+fuzz_target!(|input: &[u8]| {
+    let mut reached = check(input);
+    // The block format, or the framed one with its checksums.
+    let stream = made(input, |choice, plain| match choice & 3 {
+        3 => frame::compress(plain).unwrap(),
+        _ => snappy::compress(plain).unwrap(),
+    });
+    if let Some(stream) = stream {
+        reached |= check(&stream);
+    }
+    record(reached);
+});
+
+/// Returns whether anything was decoded.
+fn check(data: &[u8]) -> bool {
+    // Under a preamble that says it holds nothing, a first literal is refused
+    // for making more than that only once all of it has been found.
+    let body = snappy::decompressed_len(data)
+        .ok()
+        .and_then(|len| (1..=LIMIT).contains(&len).then(|| preamble(data)));
+    let mut reached = body.is_some_and(|used| {
+        let mut none = vec![0];
+        none.extend_from_slice(&data[used..]);
+        snappy::decompress(&none, 0).is_err_and(|e| e.kind() == ErrorKind::Malformed)
+            && data[used..].first().is_some_and(|tag| tag & 3 == 0)
+    });
     if let Ok(out) = snappy::decompress(data, LIMIT) {
         assert!(out.len() <= LIMIT);
+        reached |= !out.is_empty();
         assert_eq!(snappy::decompressed_len(data).unwrap(), out.len());
         let again = snappy::compress(&out).unwrap();
         assert_eq!(snappy::decompress(&again, LIMIT).unwrap(), out);
     }
     if let Ok(out) = frame::decompress(data, LIMIT) {
         assert!(out.len() <= LIMIT);
+        reached |= !out.is_empty();
     }
     if let Ok(out) = xerial::decompress(data, LIMIT) {
         assert!(out.len() <= LIMIT);
+        reached |= !out.is_empty();
     }
     // The framed decoder again, behind its stream identifier, so the
     // fuzzer reaches chunk parsing without having to find it.
@@ -27,5 +57,12 @@ fuzz_target!(|data: &[u8]| {
     framed.extend_from_slice(data);
     if let Ok(out) = frame::decompress(&framed, LIMIT) {
         assert!(out.len() <= LIMIT);
+        reached |= !out.is_empty();
     }
-});
+    reached
+}
+
+/// How many bytes the preamble takes.
+fn preamble(data: &[u8]) -> usize {
+    data.iter().take_while(|&&byte| byte & 0x80 != 0).count() + 1
+}

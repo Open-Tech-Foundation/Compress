@@ -98,7 +98,10 @@ wrong bytes. If you need integrity for those, check it at another layer.
 - **Fuzzing** (`fuzz/`, run in CI) has found no panic, limit breach or
   streaming disagreement in the time it has run. `cargo fuzz` builds with
   overflow checks and debug assertions on, so arithmetic overflow counts as a
-  failure there. It is evidence, not proof.
+  failure there. Decoders are given each input as it is, and also a valid
+  stream made from it and then damaged; every target reports what share of its
+  inputs got past the headers to the codec, and fails under 20%. It is
+  evidence, not proof.
 - **Forbidding `unsafe`** rules out memory corruption in our code. It does not
   rule out logic errors, wrong output, or excessive resource use, which is why
   the limits and tests above exist.

@@ -5,11 +5,28 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use otf_compress::brotli;
+use otf_compress::brotli::{self, Options, Quality};
+use otf_compress_fuzz::{made, record};
 
 const LIMIT: usize = 1 << 22;
 
-fuzz_target!(|data: &[u8]| {
+fuzz_target!(|input: &[u8]| {
+    let mut reached = check(input);
+    let stream = made(input, |choice, plain| {
+        let options = Options {
+            quality: Quality::new(choice % 7).unwrap(),
+            window_bits: 10 + choice / 7 % 9,
+        };
+        brotli::compress_with(plain, &options).unwrap()
+    });
+    if let Some(stream) = stream {
+        reached |= check(&stream);
+    }
+    record(reached);
+});
+
+/// Returns whether anything was decoded.
+fn check(data: &[u8]) -> bool {
     let whole = brotli::decompress(data, LIMIT);
     if let Ok(out) = &whole {
         assert!(out.len() <= LIMIT, "brotli exceeded its own bound");
@@ -29,6 +46,7 @@ fuzz_target!(|data: &[u8]| {
     if result.is_ok() {
         result = decoder.finish().map(|out| streamed.extend(out));
     }
+    let reached = !streamed.is_empty();
     match (whole, result) {
         (Ok(out), Ok(())) => assert_eq!(out, streamed, "streaming and one-shot disagree"),
         (Err(_), Err(_)) => {}
@@ -38,4 +56,5 @@ fuzz_target!(|data: &[u8]| {
             streamed
         ),
     }
-});
+    reached
+}

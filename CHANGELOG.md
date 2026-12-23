@@ -52,6 +52,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   how to spell it out backwards, so a code decodes to a single copy.
 - Adler-32 is computed in lanes the compiler can vectorize, over four times
   as fast.
+- Every fuzz target reports what share of its inputs reached the codec, and
+  `tsr fuzz` fails one under 20%. Besides raw input, the decoder targets now
+  decode streams made from it by our encoders and then damaged, and the
+  round-trip targets also expand it to as much as 200 KB. Targets run in
+  parallel, and what they find no longer lands in the checked-in corpus.
 - The benchmarks also compress images as a PNG encoder hands them to
   deflate, filtered RGBA rows: a 1200×630 card, a photograph and a
   screenshot, pinned by hash in `conformance/vectors/images.sha256`. `bench`

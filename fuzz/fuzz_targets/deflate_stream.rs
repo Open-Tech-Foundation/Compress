@@ -8,10 +8,11 @@
 use libfuzzer_sys::fuzz_target;
 use otf_compress::deflate::{self, Flush, Level};
 use otf_compress::{gzip, zlib};
+use otf_compress_fuzz::{expand, record};
 
 fuzz_target!(|input: &[u8]| {
     let Some((&settings, mut rest)) = input.split_first() else {
-        return;
+        return record(false);
     };
     let level = Level::new(settings % 10).unwrap();
     // Window 8..=15 bits for raw deflate.
@@ -20,7 +21,9 @@ fuzz_target!(|input: &[u8]| {
     let mut raw = deflate::Encoder::with_window_bits(level, bits).unwrap();
     let mut wrapped = zlib::Encoder::new(level);
     let mut member = gzip::Encoder::new(level);
-    let mut decoder = deflate::Decoder::new(input.len());
+    // Each piece as it is, or as a recipe for more.
+    let recipes = settings & 0x80 != 0;
+    let mut decoder = deflate::Decoder::new(1 << 26);
     let (mut packed, mut data, mut decoded) = (Vec::new(), Vec::new(), Vec::new());
     let (mut zlib_packed, mut gzip_packed) = (Vec::new(), Vec::new());
     let mut flushed = false;
@@ -31,6 +34,11 @@ fuzz_target!(|input: &[u8]| {
         let size = usize::from(control & 0x3F).min(tail.len());
         let (piece, tail) = tail.split_at(size);
         rest = tail;
+        let piece = &if recipes {
+            expand(piece)
+        } else {
+            piece.to_vec()
+        };
         let mut out = raw.push(piece).unwrap();
         zlib_packed.extend(wrapped.push(piece).unwrap());
         gzip_packed.extend(member.push(piece).unwrap());
@@ -59,6 +67,7 @@ fuzz_target!(|input: &[u8]| {
     zlib_packed.extend(wrapped.finish().unwrap());
     gzip_packed.extend(member.finish().unwrap());
 
+    record(!data.is_empty());
     assert_eq!(decoded, data);
     assert_eq!(zlib::decompress(&zlib_packed, data.len()).unwrap(), data);
     assert_eq!(gzip::decompress(&gzip_packed, data.len()).unwrap(), data);

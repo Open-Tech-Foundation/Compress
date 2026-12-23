@@ -15,7 +15,8 @@
 use libfuzzer_sys::fuzz_target;
 use otf_compress::lz4::frame as lz4_frame;
 use otf_compress::snappy::frame;
-use otf_compress::{Error, ErrorKind, brotli, deflate, gzip, zlib, zstd};
+use otf_compress::{Error, ErrorKind, Level, brotli, deflate, gzip, zlib, zstd};
+use otf_compress_fuzz::{made, record};
 
 const LIMIT: usize = 1 << 20;
 
@@ -79,14 +80,50 @@ fn one_shot(which: u8, data: &[u8], limit: usize) -> Result<Vec<u8>, Error> {
     }
 }
 
+/// Compress `plain` in the format `which` picks.
+fn encode(which: u8, choice: u8, plain: &[u8]) -> Vec<u8> {
+    let level = Level::new(choice % 10).unwrap();
+    match which % 7 {
+        0 => deflate::compress(plain, level).unwrap(),
+        1 => zlib::compress(plain, level).unwrap(),
+        2 => gzip::compress(plain, level).unwrap(),
+        3 => {
+            let options = brotli::Options {
+                quality: brotli::Quality::new(choice % 6).unwrap(),
+                window_bits: 10 + choice / 6 % 9,
+            };
+            brotli::compress_with(plain, &options).unwrap()
+        }
+        4 => zstd::compress(plain, zstd::Level::new(1 + choice % 9).unwrap()).unwrap(),
+        5 => frame::compress(plain).unwrap(),
+        _ => {
+            let options = lz4_frame::Options {
+                independent_blocks: choice & 1 != 0,
+                content_checksum: choice & 2 != 0,
+                ..lz4_frame::Options::default()
+            };
+            lz4_frame::compress_with(plain, &options).unwrap()
+        }
+    }
+}
+
 fuzz_target!(|input: &[u8]| {
     let Some((&which, rest)) = input.split_first() else {
-        return;
+        return record(false);
     };
     let Some((seed, data)) = rest.split_first_chunk::<8>() else {
-        return;
+        return record(false);
     };
-    let mut state = u64::from_le_bytes(*seed) | 1;
+    let mut reached = check(which, *seed, data);
+    if let Some(stream) = made(data, |choice, plain| encode(which, choice, plain)) {
+        reached |= check(which, *seed, &stream);
+    }
+    record(reached);
+});
+
+/// Returns whether anything was decoded.
+fn check(which: u8, seed: [u8; 8], data: &[u8]) -> bool {
+    let mut state = u64::from_le_bytes(seed) | 1;
     let mut next = || {
         state ^= state << 13;
         state ^= state >> 7;
@@ -154,4 +191,5 @@ fuzz_target!(|input: &[u8]| {
             assert!(decoder.finish().unwrap().is_empty());
         }
     }
-});
+    !out.is_empty()
+}

@@ -5,11 +5,20 @@
 
 use libfuzzer_sys::fuzz_target;
 use otf_compress::lz4::{self, Level, frame};
+use otf_compress_fuzz::{expand, record};
 
 fuzz_target!(|input: &[u8]| {
     let Some((&[choice, step], data)) = input.split_first_chunk::<2>() else {
-        return;
+        return record(false);
     };
+    // As it is, and as a recipe for more.
+    let step = usize::from(step) * 64 + 1;
+    check(data, choice, step);
+    check(&expand(data), choice, step * 16);
+    record(!data.is_empty());
+});
+
+fn check(data: &[u8], choice: u8, step: usize) {
     let level = Level::new(choice % 12 + 1).unwrap();
     let packed = lz4::compress(data, level).unwrap();
     assert!(packed.len() <= lz4::compress_bound(data.len()));
@@ -25,7 +34,7 @@ fuzz_target!(|input: &[u8]| {
     };
     let mut encoder = frame::Encoder::new(&options);
     let mut packed = Vec::new();
-    for (i, piece) in data.chunks(usize::from(step) * 64 + 1).enumerate() {
+    for (i, piece) in data.chunks(step).enumerate() {
         packed.extend(encoder.push(piece).unwrap());
         if choice & 0x80 != 0 && i % 3 == 2 {
             packed.extend(encoder.flush().unwrap());
@@ -33,4 +42,4 @@ fuzz_target!(|input: &[u8]| {
     }
     packed.extend(encoder.finish().unwrap());
     assert_eq!(frame::decompress(&packed, data.len()).unwrap(), data);
-});
+}

@@ -16,6 +16,13 @@ otf-compress = { path = "..", features = ["brotli-encode", "zstd", "snappy", "lz
 [workspace]
 members = ["."]
 
+[lib]
+name = "otf_compress_fuzz"
+path = "src/lib.rs"
+test = false
+doc = false
+bench = false
+
 [[bin]]
 name = "inflate"
 path = "fuzz_targets/inflate.rs"

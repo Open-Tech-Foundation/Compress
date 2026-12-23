@@ -4,18 +4,50 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
+use otf_compress::ErrorKind;
 use otf_compress::lz4::{self, Level, frame};
+use otf_compress_fuzz::{made, record};
 
 const LIMIT: usize = 1 << 20;
 
-fuzz_target!(|data: &[u8]| {
+fuzz_target!(|input: &[u8]| {
+    let mut reached = check(input);
+    let level = |choice: u8| Level::new(1 + choice % 12).unwrap();
+    let block = made(input, |choice, plain| {
+        lz4::compress(plain, level(choice)).unwrap()
+    });
+    let framed = made(input, |choice, plain| {
+        let options = frame::Options {
+            level: level(choice),
+            block_size: frame::BlockSize::Max64KiB,
+            independent_blocks: choice & 0x10 != 0,
+            content_checksum: choice & 0x20 != 0,
+            block_checksum: choice & 0x40 != 0,
+            content_size: choice & 0x80 != 0,
+        };
+        frame::compress_with(plain, &options).unwrap()
+    });
+    for stream in [block, framed].into_iter().flatten() {
+        reached |= check(&stream);
+    }
+    record(reached);
+});
+
+/// Returns whether anything was decoded.
+fn check(data: &[u8]) -> bool {
+    // With no room at all, a block fails for want of it only once it has
+    // something to put there.
+    let first = lz4::decompress(data, 0);
+    let mut reached = first.is_err_and(|e| e.kind() == ErrorKind::LimitExceeded);
     if let Ok(out) = lz4::decompress(data, LIMIT) {
         assert!(out.len() <= LIMIT);
+        reached |= !out.is_empty();
         let again = lz4::compress(&out, Level::FAST).unwrap();
         assert_eq!(lz4::decompress(&again, out.len()).unwrap(), out);
     }
     if let Ok(out) = frame::decompress(data, LIMIT) {
         assert!(out.len() <= LIMIT);
+        reached |= !out.is_empty();
     }
     // Behind a frame header (linked 64 KiB blocks, no checksums), so the
     // fuzzer reaches block parsing without finding the header checksum.
@@ -23,5 +55,7 @@ fuzz_target!(|data: &[u8]| {
     framed.extend_from_slice(data);
     if let Ok(out) = frame::decompress(&framed, LIMIT) {
         assert!(out.len() <= LIMIT);
+        reached |= !out.is_empty();
     }
-});
+    reached
+}

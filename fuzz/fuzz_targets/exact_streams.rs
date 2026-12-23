@@ -11,7 +11,8 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use otf_compress::{Error, ErrorKind, deflate, gzip, zlib};
+use otf_compress::{Error, ErrorKind, Level, deflate, gzip, zlib};
+use otf_compress_fuzz::{made, record};
 
 const LIMIT: usize = 1 << 20;
 
@@ -69,14 +70,33 @@ fn decode(
     Ok(out)
 }
 
+/// Compress `plain` in the format `which` picks.
+fn encode(which: u8, choice: u8, plain: &[u8]) -> Vec<u8> {
+    let level = Level::new(choice % 10).unwrap();
+    match which % 3 {
+        0 => deflate::compress(plain, level).unwrap(),
+        1 => zlib::compress(plain, level).unwrap(),
+        _ => gzip::compress(plain, level).unwrap(),
+    }
+}
+
 fuzz_target!(|input: &[u8]| {
     let Some((&which, rest)) = input.split_first() else {
-        return;
+        return record(false);
     };
     let Some((seed, data)) = rest.split_first_chunk::<8>() else {
-        return;
+        return record(false);
     };
-    let mut state = u64::from_le_bytes(*seed) | 1;
+    let mut reached = check(which, *seed, data);
+    if let Some(stream) = made(data, |choice, plain| encode(which, choice, plain)) {
+        reached |= check(which, *seed, &stream);
+    }
+    record(reached);
+});
+
+/// Returns whether anything was decoded.
+fn check(which: u8, seed: [u8; 8], data: &[u8]) -> bool {
+    let mut state = u64::from_le_bytes(seed) | 1;
     let mut next = move || {
         state ^= state << 13;
         state ^= state >> 7;
@@ -104,12 +124,25 @@ fuzz_target!(|input: &[u8]| {
             chunked.as_ref().map(Vec::len)
         ),
     }
+    let mut reached = whole.as_ref().is_ok_and(|out| !out.is_empty());
+    let lenient = decode(Decoder::new(which, false), data, || usize::MAX);
     if let Ok(exact) = whole {
-        let lenient = decode(Decoder::new(which, false), data, || usize::MAX);
         assert_eq!(
             lenient.ok(),
             Some(exact),
             "exact succeeded where the default did not, or differently"
         );
     }
-});
+    // For a stream that fails, what came out before it did.
+    let mut decoder = Decoder::new(which, false);
+    for piece in data.chunks(16) {
+        match decoder.push(piece) {
+            Ok(out) => reached |= !out.is_empty(),
+            Err(_) => break,
+        }
+        if reached {
+            break;
+        }
+    }
+    reached
+}

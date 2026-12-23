@@ -9,18 +9,27 @@
 
 use libfuzzer_sys::fuzz_target;
 use otf_compress::brotli::{self, Encoder, Options, Quality};
+use otf_compress_fuzz::{expand, record};
 
 fuzz_target!(|input: &[u8]| {
     let Some((&[q, w, c], data)) = input.split_first_chunk::<3>() else {
-        return;
+        return record(false);
     };
     let options = Options {
         quality: Quality::new(q % 10).unwrap(),
         window_bits: 10 + w % 9,
     };
-    let mut encoder = Encoder::new(&options).unwrap();
+    // As it is, and as a recipe for more.
+    let step = usize::from(c).max(1) * 16;
+    check(data, &options, step);
+    check(&expand(data), &options, step * 64);
+    record(!data.is_empty());
+});
+
+fn check(data: &[u8], options: &Options, step: usize) {
+    let mut encoder = Encoder::new(options).unwrap();
     let mut packed = Vec::new();
-    for (i, piece) in data.chunks(usize::from(c).max(1) * 16).enumerate() {
+    for (i, piece) in data.chunks(step).enumerate() {
         packed.extend(encoder.push(piece).unwrap());
         if i % 3 == 0 {
             packed.extend(encoder.flush().unwrap());
@@ -28,4 +37,4 @@ fuzz_target!(|input: &[u8]| {
     }
     packed.extend(encoder.finish().unwrap());
     assert_eq!(brotli::decompress(&packed, data.len()).unwrap(), data);
-});
+}
