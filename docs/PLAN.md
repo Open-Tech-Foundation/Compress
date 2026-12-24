@@ -197,8 +197,9 @@ Prometheus remote-write.
 through its C API from Python's `ctypes`), whose output ours equals byte for
 byte (portable builds of 1.2 and later; 1.1's smaller hash table, and
 the CRC32-instruction hash of builds for SSE4.2, find other matches), and which agrees with us on every stream of a corrupted-stream run;
-`snap` both ways, raw and framed. Decoding is about 2.5× slower than
-`snap`'s (which uses `unsafe`): for the optimization pass.
+`snap` both ways, raw and framed. Decoding was about 2.5× slower than
+`snap`'s (which uses `unsafe`); since the 0.4 optimization pass it is at
+most 1.5× slower (`docs/BENCHMARKS.md`).
 
 ### C8 — LZ4
 Block format and frame format (content checksum, block checksums, linked and
@@ -218,8 +219,9 @@ tool tests (every level and block size, both ways; linked blocks, both
 checksums, content size, legacy `-l`) skip where the tool is absent and run
 in CI, which now installs it; they have not yet run on this machine.
 `lz4_flex` both ways. Dictionary frames are refused as unsupported. Levels
-9–12 are 0–3% larger than liblz4's; decoding is 2–4× slower than liblz4 and
-1.1–1.6× slower than `lz4_flex` (safe Rust): for the optimization pass.
+9–12 are 0–3% larger than liblz4's on text. Decoding was 1.1–1.6× slower
+than `lz4_flex` (safe Rust); since the 0.4 optimization pass it is faster on
+every benchmark input, and still slower than liblz4.
 
 ### C9 — Zstandard: flush and dictionaries
 `Encoder::flush` (end the block so the peer can decode what it has), and

@@ -21,7 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- Deflate, zlib and gzip compress 1.5–4 times as fast at every level, and
+- Deflate, zlib and gzip compress 1.4–4 times as fast at every level, and
   smaller at every level on every benchmark input. Levels 1 and 2 look at two
   candidates per position and skip most of the inside of flat image rows;
   levels 3 to 9 follow chains of four-byte matches, waiting for a better one
@@ -30,7 +30,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   what they decode to does not.
 - Huffman code lengths come from Huffman's algorithm, and package-merge runs
   only when that passes the length limit. The codes cost the same.
-- Deflate, zlib and gzip decode 2–3 times as fast, faster than
+- Deflate, zlib and gzip decode 2.4–3.2 times as fast, faster than
   `miniz_oxide` on every benchmark input. Away from the ends of the input
   and output, several symbols are decoded per 64-bit refill, through tables
   that give up to two literals, or a length or distance with its extra
@@ -45,9 +45,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   reported `Malformed`, since output is written before the block's last
   sequence is read.
 - LZ4 and Snappy decode about twice as fast on text, LZ4 faster than
-  `lz4_flex` on every benchmark input. Data that is nearly all long LZ4
-  matches, such as the screenshot, decodes slower than before. The changes: one bounds check per short sequence, and copies of
-  fixed sizes into a buffer already there. What they compress to is unchanged.
+  `lz4_flex` on every benchmark input: one bounds check per short sequence,
+  and copies of fixed sizes into a buffer already there. LZ4 data that is
+  nearly all long matches, such as the screenshot, decodes up to 5% slower
+  than before. What they compress to is unchanged.
 - LZW decodes 2–7 times as fast, faster than `weezl` on every benchmark
   input. The table now says where in the output each entry's string is, not
   how to spell it out backwards, so a code decodes to a single copy.
