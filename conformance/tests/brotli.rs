@@ -1,7 +1,8 @@
 //! Brotli: decoding Google's test vectors and the reference encoder's output
 //! at every quality (0–11) and RFC 7932 window (10–24); encoding byte for
 //! byte as Dropbox's encoder does given the same settings, which shows our
-//! wrapper passes them through.
+//! wrapper passes them through. Our decoder is compared with Dropbox's too,
+//! on streams damaged in every way a few edits can.
 //!
 //! The vectors come from `fetch-vectors.sh`; without them this fails rather
 //! than passing vacuously.
@@ -251,4 +252,134 @@ fn our_encoder_is_dropboxs_given_the_same_settings() {
             }
         }
     }
+}
+
+/// Our decoder and Dropbox's on the same bytes: the same output, or an error
+/// from both of the same kind. Returns whether it was output.
+fn assert_agrees(stream: &[u8], what: &str) -> bool {
+    use otf_compress::ErrorKind;
+
+    const LIMIT: usize = 1 << 22;
+    let ours = brotli::decompress(stream, LIMIT);
+    let theirs = otf_compress_conformance::dropbox::decompress(stream, LIMIT);
+    match (&ours, &theirs) {
+        (Ok(a), Ok(b)) => assert!(a == b, "{what}: outputs differ"),
+        // Ours refuses a meta-block that would pass the limit at its header,
+        // so whatever else may be wrong with it goes unseen.
+        (Err(a), _) if a.kind() == ErrorKind::LimitExceeded => {
+            assert!(theirs.is_err(), "{what}: {a}, but theirs decodes");
+        }
+        // Ours refuses some faults at once that theirs sees only after reading
+        // on. So with more to read, theirs must come to refuse it as well.
+        (Err(a), Err("truncated")) if a.kind() == ErrorKind::Malformed => {
+            let mut longer = stream.to_vec();
+            longer.extend(Rng::new(0xB207_3000).bytes(5_000, 256));
+            let theirs = otf_compress_conformance::dropbox::decompress(&longer, LIMIT);
+            assert_eq!(theirs, Err("malformed"), "{what}: ours {a}");
+        }
+        (Err(a), Err(b)) => {
+            let kind = match *b {
+                "truncated" => ErrorKind::Truncated,
+                _ => ErrorKind::Malformed,
+            };
+            assert_eq!(a.kind(), kind, "{what}: ours {a}, theirs {b}");
+        }
+        _ => panic!(
+            "{what}: ours {:?}, theirs {:?}",
+            ours.map(|o| o.len()),
+            theirs.map(|o| o.len())
+        ),
+    }
+    ours.is_ok()
+}
+
+/// Streams of every kind: Google's vectors, and small inputs at each quality
+/// and several windows.
+fn streams() -> Vec<(String, Vec<u8>)> {
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(vectors()).unwrap() {
+        let path = entry.unwrap().path();
+        let name = path.file_name().unwrap().to_str().unwrap().to_string();
+        let packed = std::fs::read(&path).unwrap();
+        if name.contains(".compressed") && packed.len() < 200_000 {
+            out.push((name, packed));
+        }
+    }
+    let mut rng = Rng::new(0xB207_D1FF);
+    let mut mixed = include_bytes!("../src/lib.rs").to_vec();
+    mixed.extend(rng.bytes(1_000, 256));
+    mixed.extend(rng.bytes(300, 5).iter().cycle().take(5_000));
+    for quality in 0..=11 {
+        for window in [10, 17, 24] {
+            let packed = reference_compress(&mixed, quality, window, false);
+            out.push((format!("mixed, quality {quality}, window {window}"), packed));
+        }
+    }
+    out
+}
+
+#[test]
+fn our_decoder_agrees_with_dropboxs_on_the_corpus() {
+    for (name, stream) in streams() {
+        assert!(assert_agrees(&stream, &name), "{name}");
+    }
+    for (name, data) in corpus() {
+        for quality in [0, 3, 6, 10] {
+            let packed = reference_compress(&data, quality, 18, false);
+            assert!(assert_agrees(
+                &packed,
+                &format!("{name}, quality {quality}")
+            ));
+        }
+    }
+}
+
+#[test]
+fn our_decoder_agrees_with_dropboxs_on_damaged_streams() {
+    let streams = streams();
+    let (mut good, mut bad) = (0, 0);
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..4_u64)
+            .map(|worker| {
+                let streams = &streams;
+                scope.spawn(move || {
+                    let mut rng = Rng::new(0xDA3A_6ED0 + 2 * worker);
+                    let mut counts = (0, 0);
+                    for round in 0..15_000 {
+                        let (name, stream) = &streams[rng.next() as usize % streams.len()];
+                        let mut stream = stream.clone();
+                        for _ in 0..=rng.next() % 3 {
+                            if stream.is_empty() {
+                                break;
+                            }
+                            // Half of them in the headers at the start.
+                            let within = if rng.next() % 2 == 0 { 64 } else { usize::MAX };
+                            let at = rng.next() as usize % stream.len().min(within);
+                            match rng.next() % 5 {
+                                0 | 1 => stream[at] ^= 1 << (rng.next() % 8),
+                                2 => stream[at] = rng.next() as u8,
+                                3 => stream.truncate(at + 1),
+                                _ => stream.insert(at, rng.next() as u8),
+                            }
+                        }
+                        let what = format!("worker {worker}, round {round}, {name}");
+                        if assert_agrees(&stream, &what) {
+                            counts.0 += 1;
+                        } else {
+                            counts.1 += 1;
+                        }
+                    }
+                    counts
+                })
+            })
+            .collect();
+        for worker in workers {
+            let counts = worker.join().unwrap();
+            good += counts.0;
+            bad += counts.1;
+        }
+    });
+    // Without a checksum in the format, plenty of damage decodes to
+    // something: then both must decode it to the same thing.
+    assert!(good > 1_000 && bad > 1_000, "{good} decoded, {bad} did not");
 }

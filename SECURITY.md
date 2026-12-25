@@ -35,9 +35,10 @@ encoder given a dictionary holds a copy of its content as history.
 
 | Guarantee | How it holds | Checked by |
 | --- | --- | --- |
-| **No memory unsafety in our code** | `#![forbid(unsafe_code)]`. Brotli uses Dropbox's crates with their `unsafe` features off: the decoder then forbids `unsafe`, and the encoder's only `unsafe` is in its C bindings and command-line tool, which we do not build. | The compiler |
+| **No memory unsafety in our code** | `#![forbid(unsafe_code)]`. Brotli's encoder is Dropbox's crate, whose only `unsafe` is in its C bindings and command-line tool, which we do not build. | The compiler |
 | **Malformed input is an error, never a panic** | Every parse is fallible; lints deny `unwrap`, `expect` and `panic!`, and warn on indexing that can fail, which CI treats as an error. | One fuzz target per decoder (`fuzz/`), plus `streaming_state` for call sequences |
 | **Output never exceeds the limit you pass** | Checked before output is produced; one byte over is an error, not a short read. | Unit tests at the exact boundary; `tests/streaming_contract.rs` under random chunking |
+| **A call to `decode_into` produces no more than its buffer holds** | Decoding pauses once the buffer is full, with at most one block or chunk decoded and waiting. The output, and any error after it, are the same however input and output are cut. | `tests/streaming_contract.rs`; `conformance/tests/memory.rs`, which counts what each decoder allocates while a 64 MiB bomb comes out 4 KiB at a time; the fuzz targets, with random buffer sizes |
 | **Work grows linearly with input plus output** | No step's cost depends on how much input or output came before. | `tests/resource_bounds.rs`, on inputs built to make per-unit overhead dominate |
 | **Streaming calls follow one contract** | Empty pushes are no-ops; after an error every call returns that error; after `finish`, more input is an error. | `tests/streaming_contract.rs`, the `streaming_state` fuzz target |
 
@@ -45,17 +46,18 @@ encoder given a dictionary holds a copy of its content as history.
 
 The output limit caps what a decoder produces. Separately, a streaming decoder
 holds some state of its own between calls. That state is bounded as below,
-whatever the input says, and whatever one `push` expands to. It is in addition
-to the input of the current `push` (copied while it is decoded) and to the
-output each call returns, which is yours.
+whatever the input says, and whatever one call expands to. It is in addition to
+the output `push` returns, which is yours, and is everything the input of that
+call expands to, up to the limit. `decode_into` returns none: for hostile input
+arriving in large pieces, use it.
 
 | Decoder | Held between calls | Checked by |
 | --- | --- | --- |
-| Deflate, zlib | 32 KiB window, at most 64 KiB of output not yet returned, at most 128 KiB of consumed input awaiting compaction, Huffman tables | `streaming_memory_is_bounded`, `bounded_decoding_holds_one_drain` in `src/deflate/inflate.rs` |
-| gzip | The deflate state above, at most 64 KiB of input the inflater has not consumed, and the header: file name and comment up to 64 KiB each, extra field up to 64 KiB | `streaming_memory_is_bounded` in `src/gzip.rs` |
+| Deflate, zlib | 32 KiB window, at most 64 KiB of output not yet returned, at most 128 KiB of input, Huffman tables | `streaming_memory_is_bounded`, `bounded_decoding_holds_one_drain` in `src/deflate/inflate.rs` |
+| gzip | The deflate state above, and the header: file name and comment up to 64 KiB each, extra field up to 64 KiB | `streaming_memory_is_bounded` in `src/gzip.rs` |
 | Zstandard | The frame's window, **capped by your output limit**, plus three blocks (384 KiB) of history; one block (128 KiB) of input; Huffman and FSE tables (a few KiB); the dictionary you supplied | `streaming_memory_is_bounded` in `src/zstd/mod.rs` |
-| Brotli | The stream's window: **up to 16 MiB, set by the stream, not by your output limit**; Dropbox's decoder tables; a 64 KiB output buffer. The non-standard large-window extension, which could demand 1 GiB, is refused. | `large_window_streams_are_refused` in `conformance/tests/brotli.rs` |
-| Snappy, framed | One chunk: at most 384 KiB of compressed input, refused before it is buffered if longer; padding and skippable chunks are skipped, not held | Unit tests in `src/snappy/frame.rs` |
+| Brotli | The stream's window, at most 16 MiB and **capped by your output limit**, plus 65 KiB, allocated as output comes (while it grows, up to a sixteenth more); prefix codes and context maps, typically under 160 KiB, and at most about 10 MiB for a header with 256 codes of each kind; at most 128 KiB of input. The non-standard large-window extension, which could demand 1 GiB, is refused. | `conformance/tests/memory.rs`; `large_window_streams_are_refused` in `conformance/tests/brotli.rs` |
+| Snappy, framed | One chunk: at most 384 KiB of compressed input, refused before it is buffered if longer; the 64 KiB the last one decoded to; padding and skippable chunks are skipped, not held | Unit tests in `src/snappy/frame.rs` |
 | LZ4, framed | One block as stored, at most the frame's block size (4 MiB at most; a legacy block, just over 8 MiB) and refused before it is buffered if larger; that block decoded, beside 64 KiB of history; skippable frames are skipped, not held | Unit tests in `src/lz4/frame.rs` |
 | LZW, PackBits, RunLength, raw Snappy, snappy-java's framing, LZ4 blocks | No streaming decoder: one call takes the whole input and returns the whole output (at most the limit). LZW's string table is fixed at 4096 entries. | Unit tests in each module |
 
@@ -72,12 +74,12 @@ the whole output, at most the limit.
   decodes at about 6 MB/s (release build, one core of an i7-8700K); ordinary
   data decodes far faster ([benchmarks](docs/BENCHMARKS.md)). If that matters
   to you, decode under a deadline or limit the input.
-- **The output limit itself.** It is the main lever, and for Zstandard it also
-  caps the window held. Choose the smallest your application allows.
+- **The output limit itself.** It is the main lever, and for Zstandard and
+  Brotli it also caps the window held. Choose the smallest your application allows.
 - **What you do with the output.** Data that decodes successfully is still
   untrusted.
-- **Brotli's window.** It is up to 16 MiB per decoder whatever the output
-  limit, so many concurrent Brotli decoders cost up to 16 MiB each.
+- **How many decoders you run.** A Brotli stream may use a 16 MiB window, if
+  your output limit is that high, so many at once cost that much each.
 
 ### Integrity
 
@@ -98,13 +100,17 @@ wrong bytes. If you need integrity for those, check it at another layer.
 - **Fuzzing** (`fuzz/`, run in CI) has found no panic, limit breach or
   streaming disagreement in the time it has run. `cargo fuzz` builds with
   overflow checks and debug assertions on, so arithmetic overflow counts as a
-  failure there. It is evidence, not proof.
+  failure there. Decoders are given each input as it is, and also a valid
+  stream made from it and then damaged; every target reports what share of its
+  inputs got past the headers to the codec, and fails under 20%. It is
+  evidence, not proof.
 - **Forbidding `unsafe`** rules out memory corruption in our code. It does not
   rule out logic errors, wrong output, or excessive resource use, which is why
   the limits and tests above exist.
-- **Brotli's decoder is Dropbox's code.** We fuzz it through our wrapper, but a
+- **Brotli's encoder is Dropbox's code.** We fuzz it through our wrapper, but a
   panic inside it cannot be caught in `no_std`; we would treat one as a
-  vulnerability and report it upstream.
+  vulnerability and report it upstream. The decoder is ours, and is checked
+  against Dropbox's on damaged streams and in its fuzz target.
 
 ## Out of scope
 

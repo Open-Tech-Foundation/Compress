@@ -1,7 +1,7 @@
 [package]
 name = "otf-compress"
 description = "Compression for Rust: deflate, zlib, gzip, Zstandard, Brotli, Snappy, LZ4, LZW, PackBits and RunLength behind one API. Every decoder takes an output limit; no_std; built for untrusted input."
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 rust-version = "1.85"
 license = "Apache-2.0"
@@ -16,9 +16,6 @@ exclude = ["/fuzz", "/docs", "/scripts", "/.github", "/conformance", "/AGENTS.md
 # proven in its production, with `unsafe` off, behind that format's feature.
 # Never dev-dependencies: reference crates live in `conformance/`.
 [dependencies]
-# Dropbox's port of Google's Brotli decoder. Default features off: no `std`,
-# and `unsafe` stays forbidden (it is only enabled by their `unsafe` feature).
-brotli-decompressor = { version = "6.4", default-features = false, optional = true }
 # Dropbox's port of Google's Brotli encoder. Default features off: no `std`.
 # Its library code has no `unsafe` (only its CLI and C bindings, not built).
 brotli = { version = "9.1", default-features = false, optional = true }
@@ -28,11 +25,11 @@ brotli = { version = "9.1", default-features = false, optional = true }
 default = ["deflate", "gzip", "lz4", "lzw", "packbits", "runlength", "snappy", "zstd"]
 # Deflate (RFC 1951) and zlib (RFC 1950), both directions.
 deflate = []
-# Brotli decoding (RFC 7932), through Dropbox's crate. Not default: it is
-# the one format with dependencies (P1).
-brotli = ["dep:brotli-decompressor"]
-# Brotli encoding as well, through Dropbox's encoder: a larger build, so a
-# separate feature for those who only decode (WOFF2, JPEG XL).
+# Brotli decoding (RFC 7932), our own. Not default: the dictionary the format
+# builds in adds 120 KB to a program.
+brotli = []
+# Brotli encoding as well, through Dropbox's encoder: the one feature with
+# dependencies (P1), so apart from decoding (HTTP clients, WOFF2, JPEG XL).
 brotli-encode = ["brotli", "dep:brotli"]
 # gzip (RFC 1952), multi-member, both directions.
 gzip = ["deflate"]

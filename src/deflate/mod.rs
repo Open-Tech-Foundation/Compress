@@ -8,8 +8,10 @@
 //! # Ok::<(), otf_compress::Error>(())
 //! ```
 
+mod blocks;
 pub(crate) mod encode;
 pub(crate) mod inflate;
+mod lz77;
 mod stream;
 
 use alloc::vec::Vec;
@@ -19,7 +21,8 @@ pub(crate) use encode::zlib_compress;
 pub use inflate::Inflater;
 pub use stream::{Encoder, Flush};
 
-use crate::Result;
+use crate::lifecycle::{self, Lifecycle, Stage, Stream};
+use crate::{Error, Progress, Result};
 
 /// Compress `data` into a raw deflate stream at `level`.
 ///
@@ -45,7 +48,8 @@ pub fn decompress(data: &[u8], limit: usize) -> Result<Vec<u8>> {
 #[derive(Debug)]
 pub struct Decoder {
     inflater: Inflater,
-    life: crate::lifecycle::Lifecycle,
+    life: Lifecycle,
+    exact: bool,
 }
 
 impl Decoder {
@@ -54,8 +58,22 @@ impl Decoder {
     pub fn new(limit: usize) -> Self {
         Self {
             inflater: Inflater::new(limit),
-            life: crate::lifecycle::Lifecycle::default(),
+            life: Lifecycle::default(),
+            exact: false,
         }
+    }
+
+    /// Hold the input to exactly one stream: a byte after the final block is
+    /// an error, where by default it is ignored.
+    ///
+    /// The default suits containers that pad what follows a stream (PDF);
+    /// this suits a transport whose input *is* the stream, such as HTTP's
+    /// `Content-Encoding` or the web's `DecompressionStream`, where ignored
+    /// bytes are bytes a reader on the other side may see differently.
+    #[must_use]
+    pub const fn exact(mut self) -> Self {
+        self.exact = true;
+        self
     }
 
     /// Supply more compressed bytes and return whatever they decoded to.
@@ -68,11 +86,18 @@ impl Decoder {
     /// Returns [`crate::Error`] for malformed input, output beyond the
     /// limit, input after `finish`, or an earlier error.
     pub fn push(&mut self, data: &[u8]) -> Result<Vec<u8>> {
-        if let Some(answer) = self.life.before_push(data, "deflate") {
-            return answer;
-        }
-        let result = self.push_inner(data);
-        self.life.record(result, false)
+        lifecycle::push(self, data)
+    }
+
+    /// Decode from `input` into `output`, stopping when it is full: see
+    /// [`Progress`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::push`], once the output before the error has been handed
+    /// over.
+    pub fn decode_into(&mut self, input: &[u8], output: &mut [u8]) -> Result<Progress> {
+        lifecycle::decode_into(self, input, output)
     }
 
     /// Declare the input over and return the last of the output. Calling it
@@ -83,37 +108,41 @@ impl Decoder {
     /// Returns [`crate::Error`] if the input ended early or was invalid, or
     /// for an earlier error.
     pub fn finish(&mut self) -> Result<Vec<u8>> {
-        if let Some(answer) = self.life.before_finish() {
-            return answer;
-        }
-        let result = self.finish_inner();
-        self.life.record(result, true)
+        lifecycle::finish(self)
+    }
+}
+
+impl Stream for Decoder {
+    const FORMAT: &'static str = "deflate";
+
+    fn life(&mut self) -> &mut Lifecycle {
+        &mut self.life
     }
 
-    /// Supply more compressed bytes and return whatever they decoded to.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`crate::Error`] for a malformed stream or exceeding the limit.
-    fn push_inner(&mut self, data: &[u8]) -> Result<Vec<u8>> {
-        self.inflater.feed(data);
-        let mut out = Vec::new();
-        self.inflater.decode_into(&mut out)?;
-        Ok(out)
+    fn held(&self) -> &[u8] {
+        self.inflater.waiting()
     }
 
-    /// Declare the input over and return the last of the output.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`crate::Error`] if the stream is truncated.
-    fn finish_inner(&mut self) -> Result<Vec<u8>> {
-        self.inflater.end_of_input();
-        let mut out = Vec::new();
-        self.inflater.decode_into(&mut out)?;
-        if !self.inflater.is_finished() {
-            return Err(crate::Error::truncated("deflate", "stream is truncated"));
+    fn release(&mut self, count: usize) {
+        self.inflater.take(count);
+    }
+
+    fn advance(&mut self, input: &[u8], want: usize) -> Result<(usize, Stage)> {
+        let (used, stage) = self.inflater.advance(input, want)?;
+        if self.exact && stage == Stage::Ended && used < input.len() {
+            return Err(Error::malformed(
+                "deflate",
+                "input continues after the end of the stream",
+            ));
         }
-        Ok(out)
+        Ok((used, stage))
+    }
+
+    fn end(&mut self) -> Result<()> {
+        if self.inflater.is_finished() {
+            Ok(())
+        } else {
+            Err(Error::truncated("deflate", "stream is truncated"))
+        }
     }
 }

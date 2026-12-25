@@ -5,6 +5,7 @@
 use std::path::PathBuf;
 
 use ::zstd::zstd_safe::CParameter;
+use otf_compress::ErrorKind;
 use otf_compress::zstd::{self, Dictionary};
 use otf_compress_conformance::{Rng, corpus};
 
@@ -147,6 +148,113 @@ fn trained_dictionaries_decode() {
             zstd::decompress_with_dictionary(&packed, &raw_dictionary, sample.len()).unwrap()
                 == *sample
         );
+    }
+}
+
+/// The decoder has a fast path away from the edges of its input and output
+/// and a careful one at them: small frames of every size, and the output
+/// limit at, over and just under the size.
+#[test]
+fn every_small_size_and_limit_decodes() {
+    let mut rng = Rng::new(0x5A11_0004);
+    let noise = rng.bytes(1200, 23);
+    let text = corpus()
+        .into_iter()
+        .map(|(_, data)| data)
+        .max_by_key(Vec::len)
+        .unwrap();
+    for size in 0..1200 {
+        let mut mixed = text[..size.min(text.len())].to_vec();
+        mixed.truncate(size / 2);
+        mixed.extend_from_slice(&noise[..size - mixed.len()]);
+        for level in [1, 19] {
+            let packed = ::zstd::bulk::compress(&mixed, level).unwrap();
+            for limit in [size, size + 1, size + 40, 1 << 20] {
+                assert!(
+                    decode_both(&packed, limit, 61) == mixed,
+                    "{size} bytes, level {level}, limit {limit}"
+                );
+            }
+            if let Some(short) = size.checked_sub(1) {
+                let error = zstd::decompress(&packed, short).unwrap_err();
+                assert_eq!(error.kind(), ErrorKind::LimitExceeded, "{size} bytes");
+            }
+        }
+    }
+}
+
+/// Whatever is done to a frame, we decode it if libzstd does and to the same
+/// bytes, and refuse it if libzstd does.
+///
+/// But for two rules on Huffman streams, which libzstd's portable loop checks
+/// and its faster one for four streams, `HUF_decompress4X1_usingDTable_internal_fast`,
+/// does not: that the last byte "cannot be 0" (RFC 8878 §4.2), and that a
+/// stream is "entirely and exactly consumed" (§4.2.2).
+#[test]
+fn damaged_frames_decode_as_libzstd_does() {
+    let mut rng = Rng::new(0xDA3A_6ED0);
+    let (mut decoded, mut refused) = (0, 0);
+    for (name, data) in corpus() {
+        let data = &data[..data.len().min(3000)];
+        for level in [1, 3, 19] {
+            let packed = ::zstd::bulk::compress(data, level).unwrap();
+            for _ in 0..200 {
+                let mut damaged = packed.clone();
+                // Not the frame header: what it may state is another matter.
+                let at = 6 + rng.next() as usize % packed.len().saturating_sub(6).max(1);
+                if let Some(byte) = damaged.get_mut(at) {
+                    *byte ^= 1 << (rng.next() % 8);
+                }
+                let limit = 1 << 18;
+                let ours = zstd::decompress(&damaged, limit);
+                match ::zstd::bulk::decompress(&damaged, limit) {
+                    Ok(theirs) => {
+                        decoded += 1;
+                        match ours {
+                            Ok(ours) => {
+                                assert!(ours == theirs, "{name}, level {level}, byte {at}");
+                            }
+                            Err(error) => {
+                                let error = error.to_string();
+                                assert!(
+                                    error.contains("a Huffman stream does not end where")
+                                        || error.contains("lacks its end marker"),
+                                    "{name}, level {level}, byte {at}: {error}"
+                                );
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        refused += 1;
+                        assert!(ours.is_err(), "{name}, level {level}, byte {at}");
+                    }
+                }
+            }
+        }
+    }
+    assert!(decoded > 500 && refused > 500, "{decoded} and {refused}");
+}
+
+/// Matches that begin in the dictionary and run on into the frame, at every
+/// distance from the seam and longer than a wide copy.
+#[test]
+fn matches_across_the_end_of_a_dictionary_decode() {
+    let mut rng = Rng::new(0xD1C7_0005);
+    let raw = rng.bytes(4096, 256);
+    let dictionary = Dictionary::new(&raw).unwrap();
+    for level in [1, 9, 19] {
+        let mut cctx = ::zstd::bulk::Compressor::with_dictionary(level, &raw).unwrap();
+        for tail in 1..120 {
+            for length in [tail + 1, tail + 17, tail + 70, 900] {
+                // The dictionary's last `tail` bytes over and over.
+                let period = &raw[raw.len() - tail..];
+                let mut data: Vec<u8> = period.iter().copied().cycle().take(length).collect();
+                data.extend_from_slice(&raw[100..180]);
+                let packed = cctx.compress(&data).unwrap();
+                let back = zstd::decompress_with_dictionary(&packed, &dictionary, data.len());
+                assert!(back.unwrap() == data, "level {level}, {tail} then {length}");
+            }
+        }
     }
 }
 

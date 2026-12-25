@@ -1,7 +1,7 @@
 //! Decoding work grows linearly with input plus output, even for inputs
 //! built to make per-unit overhead dominate: many empty members, blocks,
 //! frames or clear codes, tiny units that each carry their own tables, and
-//! streams fed one byte per `push`.
+//! streams fed one byte per `push`, or taken one byte per `decode_into`.
 //!
 //! Each case is timed at size N and 8N. Linear work scales by about 8;
 //! quadratic by 64. A ratio above 24 fails. Timings are the best of three,
@@ -12,7 +12,9 @@
     feature = "gzip",
     feature = "lzw",
     feature = "brotli-encode",
-    feature = "zstd"
+    feature = "zstd",
+    feature = "snappy",
+    feature = "lz4"
 ))]
 #![allow(
     clippy::unwrap_used,
@@ -24,7 +26,9 @@
 
 use std::time::{Duration, Instant};
 
-use otf_compress::{BitOrder, Level, LzwDecoder, brotli, deflate, gzip, zstd};
+use otf_compress::{
+    BitOrder, Error, Level, LzwDecoder, Progress, Status, brotli, deflate, gzip, lz4, snappy, zstd,
+};
 
 const LIMIT: usize = 1 << 30;
 
@@ -286,4 +290,59 @@ fn every_format_fed_a_byte_at_a_time() {
             )
         },
     );
+}
+
+/// Take the output of `data` a byte per call, all the rest of the input being
+/// there each time, as a caller with a small buffer has it.
+fn taken_bytewise(
+    mut data: &[u8],
+    mut decode_into: impl FnMut(&[u8], &mut [u8]) -> Result<Progress, Error>,
+) {
+    let mut byte = [0];
+    loop {
+        let progress = decode_into(data, &mut byte).unwrap();
+        data = &data[progress.consumed..];
+        if progress.status != Status::NeedsOutput {
+            assert!(data.is_empty());
+            break;
+        }
+    }
+}
+
+#[test]
+fn every_format_taken_a_byte_at_a_time() {
+    macro_rules! check {
+        ($name:literal, $decoder:ty, $compress:expr) => {
+            for (kind, plain) in [("noise", noise as fn(usize) -> Vec<u8>), ("text", text)] {
+                assert_linear(
+                    &format!("{}, {kind}, a byte out at a time", $name),
+                    40_000,
+                    |len| $compress(&plain(len)).unwrap(),
+                    |d| {
+                        let mut decoder = <$decoder>::new(LIMIT);
+                        taken_bytewise(d, |i, o| decoder.decode_into(i, o));
+                    },
+                );
+            }
+        };
+    }
+    check!("deflate", deflate::Decoder, |d: &[u8]| deflate::compress(
+        d,
+        Level::DEFAULT
+    ));
+    check!("gzip", gzip::Decoder, |d: &[u8]| gzip::compress(
+        d,
+        Level::DEFAULT
+    ));
+    check!("brotli", brotli::Decoder, |d: &[u8]| {
+        brotli::compress(d, brotli::Quality::BALANCED)
+    });
+    check!("zstd", zstd::Decoder, |d: &[u8]| zstd::compress(
+        d,
+        zstd::Level::DEFAULT
+    ));
+    check!("snappy", snappy::frame::Decoder, snappy::frame::compress);
+    check!("lz4", lz4::frame::Decoder, |d: &[u8]| {
+        lz4::frame::compress(d, lz4::Level::FAST)
+    });
 }

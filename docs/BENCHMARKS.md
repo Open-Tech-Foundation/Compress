@@ -1,7 +1,7 @@
 # Benchmarks
 
-**Measured:** 2026-12-02 · Intel Core i7-8700K @ 3.70 GHz, one thread ·
-rustc 1.99.0, release build
+**Measured:** 2026-12-24, Brotli 2026-12-25 · Intel Core i7-8700K @ 3.70 GHz, one thread ·
+rustc 1.100.1, release build
 
 P8: each format is measured against its reference from the first release,
 and the gap is recorded rather than guessed. Each comparison sets us beside
@@ -18,8 +18,9 @@ For a fair comparison of decoders, every decoder in a row decodes **the same
 stream**: the C reference's output (the Rust reference's for LZW; ours for
 Snappy and LZ4, which at LZ4's level 1 and for Snappy is the C reference's
 byte for byte). Size and
-encoding speed are each encoder's own. Speeds are uncompressed MB/s, median
-of repeated runs. Regenerate with `tsr bench` (after
+encoding speed are each encoder's own. Speeds are uncompressed MB/s: the median
+of repeated runs, and the best of three to six passes over the whole table,
+since other work on the machine slowed some. Regenerate with `tsr bench` (after
 `conformance/fetch-vectors.sh`), which prints the result tables.
 
 | Implementation | Version | Kind |
@@ -30,62 +31,112 @@ of repeated runs. Regenerate with `tsr bench` (after
 | `miniz_oxide` | 0.9.1 (flate2's default backend) | safe Rust |
 | `zlib-rs` | 0.6.9 (a port of zlib-ng) | Rust, `unsafe` + SIMD |
 | `ruzstd` | 0.9.1 | Rust, some `unsafe` |
-| Dropbox `brotli` | 9.1.3 (which ours wraps) | safe Rust in the build used |
+| Dropbox `brotli` | 9.1.3 (our encoder wraps it) | safe Rust in the build used |
 | `weezl` | 0.1.12 | safe Rust |
 | `snap` | 1.1.2 | Rust, `unsafe` |
 | liblz4 | 1.10.0, via `lz4` 1.28.1, `lz4-sys` 1.11.1 | C |
 | `lz4_flex` | 0.11.7, default (safe) features | safe Rust |
 
-Inputs are classic corpus files shipped with Google's Brotli test vectors:
-three texts and a binary map tile.
+Inputs are classic corpus files shipped with Google's Brotli test vectors
+(three texts and a binary map tile) and three images as a PNG encoder hands
+them to deflate, filtered RGBA rows: a 1200×630 card, a photograph and a
+screenshot. Brotli runs on the images at quality 5 only: 11 takes minutes to
+encode them.
 
 ## Summary
 
-Ratios are ours ÷ theirs across the four inputs: above 1 is better for
-speed, below 1 is better for size.
+Ratios are ours ÷ theirs across the inputs and settings below: above 1 is
+better for speed, below 1 is better for size.
 
 | Format | Against | Size | Encode speed | Decode speed |
 |---|---|---|---|---|
-| Zstandard | libzstd (C) | 0.97–1.07 | 0.13–0.51 at levels 1–9; 1.0–4.5 at 19 | 0.20–0.31 |
-| Zstandard | `ruzstd` (Rust, some `unsafe`) | 0.83–0.90 at level 1 | 0.89–1.17 at level 1 | **1.17–1.34** |
-| zlib | zlib (C) | 0.95–1.00 | 0.43–0.75 | 0.52–0.76 |
-| zlib | `miniz_oxide` (safe Rust) | 0.79–1.00 | 0.21–0.69 | 0.44–0.60 |
-| zlib | `zlib-rs` (Rust, `unsafe` + SIMD) | 0.74–1.00 | 0.19–0.50 | 0.27–0.33 |
-| Brotli | Google Brotli (C) | 1.00 | 0.60–1.00 | 0.97–1.11 |
-| Brotli | Dropbox `brotli` (safe Rust) | 1.00 | 0.97–1.00 | 0.99–1.04 |
-| LZW | `weezl` (safe Rust) | 1.00 | **1.47–1.70** | 0.67–0.69 |
-| Snappy | `snap` (Rust, `unsafe`) | 0.99 | 0.79–0.85 | 0.37–0.47 |
-| LZ4 | liblz4 (C) | 1.00 at level 1; 1.00–1.03 at 9 and 12 | 0.47–0.64 at 1; 0.64–0.75 at 9; 1.07–1.14 at 12 | 0.26–0.53 |
-| LZ4 | `lz4_flex` (safe Rust) | 1.00 at level 1 | 0.70–0.88 | 0.63–0.92 |
+| Zstandard | libzstd (C) | 0.92–1.08 | 0.13–4.67 | 0.45–0.75 |
+| Zstandard | `ruzstd` (Rust, some `unsafe`) | 0.44–0.90 | 0.93–1.93 | 2.29–16.17 |
+| zlib | zlib (C) | 0.82–1.00 | 1.13–4.40 | 1.38–4.06 |
+| zlib | `miniz_oxide` (safe Rust) | 0.75–1.00 | 0.71–2.33 | 1.16–1.80 |
+| zlib | `zlib-rs` (Rust, `unsafe` + SIMD) | 0.67–1.04 | 0.51–2.72 | 0.78–1.00 |
+| Brotli | Google Brotli (C) | 1.00–1.03 | 0.46–0.76 | 0.93–2.52 |
+| Brotli | Dropbox `brotli` (safe Rust) | 1.00–1.00 | 0.94–1.06 | 0.88–1.23 |
+| LZW | `weezl` (safe Rust) | 1.00–1.00 | 1.36–1.74 | 1.54–4.52 |
+| Snappy | `snap` (Rust, `unsafe`) | 0.95–1.00 | 0.78–0.91 | 0.73–1.18 |
+| LZ4 | liblz4 (C) | 1.00–1.11 | 0.10–1.39 | 0.59–1.00 |
+| LZ4 | `lz4_flex` (safe Rust) | 1.00–1.00 | 0.69–1.05 | 1.02–3.25 |
 
-- **Zstandard** (written here): sizes within −3% to +7% of libzstd. Among the
-  Rust implementations ours decodes fastest, 17–34% faster than `ruzstd`, and
-  is the only one with an encoder above zstd's level 1 (`ruzstd` implements
-  only its fastest level, whose output is 11–20% larger than ours). libzstd
-  is still 3–5× faster at decoding: the main performance gap.
-- **zlib**: our sizes match zlib's at levels 6 and 9 and are smaller at
-  level 1, where `miniz_oxide` and `zlib-rs` are 6–35% larger. On speed,
-  `miniz_oxide` (also safe Rust) decodes about 2× faster than ours and
-  `zlib-rs`, which uses `unsafe` and SIMD, 3–4× faster, faster than C zlib
-  itself (1.7–2.5×). So a safe-Rust deflate can match C, and ours has room
-  to get there.
-- **Brotli**: identical to the Dropbox crate it wraps, and on par with
-  Google's C library for decoding; Google's encoder is 1.2–1.7× faster at
-  quality 5, and level with it at 11.
-- **LZW**: within 0.2% of `weezl`'s size, encoding 1.5–1.7× faster, decoding
-  at about 0.7× its speed.
-- **Snappy** (written here): byte for byte the output of libsnappy 1.2's portable build, about 1%
-  smaller than `snap`'s; `snap` decodes 2–2.7× faster, with `unsafe`.
-- **LZ4** (written here): level 1 is byte for byte liblz4's. At levels 9 and
-  12 ours is 0–3% larger than liblz4's high compression, whose level 12 is
-  an optimal parser where ours searches hash chains more deeply. liblz4
-  decodes 2–4× faster and `lz4_flex`, also safe Rust, 1.1–1.6× faster: the
-  decoder copies short runs in fixed 16-byte moves already, and closing the
-  rest is for the optimization pass.
+## The 0.4 optimization pass
 
-How the remaining gaps could close, in safe Rust, is in the discussion of the
-next optimization pass: Zstandard's sequence execution and Huffman decoding,
-an inflate fast path, and Snappy and LZ4 decoding.
+0.3's code (at `aa3d8c5`) and 0.4's, run in turn on one core until the codecs
+that did not change scored within 8% of each other. Ratios are after ÷
+before.
+
+| What | Range | Median |
+|---|---|---|
+| zlib encoding, levels 1–9 | 1.40–4.14 | 2.67 |
+| zlib decoding | 2.42–3.19 | 2.71 |
+| Zstandard decoding | 1.72–7.53 | 2.12 |
+| LZW decoding | 2.09–7.04 | 2.94 |
+| Snappy decoding | 1.60–1.99 | 1.80 |
+| LZ4 decoding | 0.95–2.06 | 1.92 |
+
+Deflate output became smaller at every level on every input, and never larger
+than `miniz_oxide`'s. No other format's output changed.
+
+**Targets met.** Deflate decodes faster than `miniz_oxide`, LZW than `weezl`,
+LZ4 than `lz4_flex` and Zstandard than `ruzstd`, on every input. Deflate
+encodes at least as fast as `miniz_oxide`, but for the cases below.
+
+**Targets missed, or given up:**
+
+- **Deflate level 1 on the map tile** encodes at 0.7× `miniz_oxide`'s speed.
+  Its level 1 looks at one candidate per position and ours at two, which costs
+  most where little matches, and makes this output 6% smaller.
+- **Deflate levels 1 and 5 on the card** are level with `miniz_oxide`, within
+  3% either way, rather than clearly ahead. Level 1's output is 25% smaller.
+- **Zstandard decoding** is at 0.45–0.75× libzstd's speed, from
+  0.2–0.3× on text. What is left is mostly sequence execution, where libzstd
+  copies without bounds checks and uses BMI2 instructions, chosen at run time.
+- **Snappy decoding** is at 0.73–1.18× the speed of `snap`, which uses
+  `unsafe`. No target was set.
+- **LZ4 decoding of the screenshot** is 5% slower than 0.3's at levels 1 and
+  12, though over three times `lz4_flex`'s speed. It is nearly all long
+  matches, which gain nothing from faster short ones; the likely cost is
+  clearing the output buffer before writing it.
+
+## Our own Brotli decoder
+
+0.4 replaces the wrapper around Dropbox's decoder with our own. The build
+before (`729a882`) and the one after ran in turn on one core, the best of three
+passes each. Decoding, MB/s:
+
+| Input | Quality | Before (wrapper) | After | After ÷ before | After ÷ Dropbox | After ÷ Google |
+|---|---|---|---|---|---|---|
+| alice29.txt (152 KB) | 5 | 447 | 405 | 0.91 | 0.88 | 0.93 |
+| alice29.txt (152 KB) | 11 | 385 | 383 | 0.99 | 0.99 | 1.01 |
+| lcet10.txt (426 KB) | 5 | 521 | 481 | 0.92 | 0.91 | 0.96 |
+| lcet10.txt (426 KB) | 11 | 446 | 464 | 1.04 | 1.05 | 1.06 |
+| plrabn12.txt (481 KB) | 5 | 439 | 398 | 0.91 | 0.90 | 0.96 |
+| plrabn12.txt (481 KB) | 11 | 404 | 386 | 0.96 | 0.95 | 0.98 |
+| mapsdatazrh (285 KB) | 5 | 308 | 314 | 1.02 | 1.09 | 1.01 |
+| mapsdatazrh (285 KB) | 11 | 243 | 219 | 0.90 | 0.94 | 1.03 |
+| card, PNG rows (3024 KB) | 5 | 2735 | 2862 | 1.05 | 1.07 | 1.27 |
+| photo, PNG rows (1573 KB) | 5 | 416 | 400 | 0.96 | 0.95 | 1.01 |
+| screenshot, PNG rows (12382 KB) | 5 | 5242 | 6580 | 1.26 | 1.23 | 2.52 |
+
+**Target missed.** It was at least the speed of Dropbox's decoder on every
+input. Ours is at 0.88–1.23× of it, median 0.95×: ahead on the card, the
+screenshot and two of the eight text and map cases, up to 12% behind on the
+rest. Against what 0.3 shipped the median is 0.96×, and against Google's C
+1.01×. What is left is spread over the loop for literals and short matches,
+where each table lookup and copy is still bounds-checked. Small
+differences mean little: moving code around in the program is enough to change
+them. Dropbox's own unchanged decoder is up to 9% faster in the after build than
+in the before, and in a separate check unchanged code of ours moved by up to 17%
+between builds.
+
+Every other streaming decoder now goes through one driver, for `decode_into`.
+Decoding speed of the one-shot functions, after ÷ before, median of the
+benchmark's inputs: zlib 1.05, Zstandard 1.01, Snappy 1.12, LZ4 0.97. All are
+within that effect, so the tables below keep the figures of the optimization
+pass for them.
 
 ## Results
 
@@ -95,54 +146,160 @@ Decoders decode C zlib's stream at each level.
 
 | Input | Setting | Implementation | Kind | Size | Encode MB/s | Decode MB/s |
 |---|---|---|---|---|---|---|
-| alice29.txt (152 KB) | level 1 | zlib | C | 65136 | 102 | 270 |
-| alice29.txt (152 KB) | level 1 | **otf-compress** | safe Rust | 62191 | 44 | 171 |
-| alice29.txt (152 KB) | level 1 | miniz_oxide | safe Rust | 76476 | 129 | 299 |
-| alice29.txt (152 KB) | level 1 | zlib-rs | Rust, `unsafe` + SIMD | 84234 | 228 | 622 |
-| alice29.txt (152 KB) | level 6 | zlib | C | 54404 | 26 | 283 |
-| alice29.txt (152 KB) | level 6 | **otf-compress** | safe Rust | 54382 | 15 | 213 |
-| alice29.txt (152 KB) | level 6 | miniz_oxide | safe Rust | 54446 | 25 | 354 |
-| alice29.txt (152 KB) | level 6 | zlib-rs | Rust, `unsafe` + SIMD | 54643 | 58 | 703 |
+| alice29.txt (152 KB) | level 1 | zlib | C | 65136 | 103 | 271 |
+| alice29.txt (152 KB) | level 1 | **otf-compress** | safe Rust | 59652 | 143 | 533 |
+| alice29.txt (152 KB) | level 1 | miniz_oxide | safe Rust | 76476 | 127 | 302 |
+| alice29.txt (152 KB) | level 1 | zlib-rs | Rust, `unsafe` + SIMD | 84234 | 242 | 672 |
+| alice29.txt (152 KB) | level 6 | zlib | C | 54404 | 25 | 284 |
+| alice29.txt (152 KB) | level 6 | **otf-compress** | safe Rust | 54071 | 42 | 595 |
+| alice29.txt (152 KB) | level 6 | miniz_oxide | safe Rust | 54446 | 25 | 357 |
+| alice29.txt (152 KB) | level 6 | zlib-rs | Rust, `unsafe` + SIMD | 54643 | 57 | 737 |
 | alice29.txt (152 KB) | level 9 | zlib | C | 54170 | 18 | 283 |
-| alice29.txt (152 KB) | level 9 | **otf-compress** | safe Rust | 54183 | 12 | 214 |
+| alice29.txt (152 KB) | level 9 | **otf-compress** | safe Rust | 53507 | 25 | 588 |
 | alice29.txt (152 KB) | level 9 | miniz_oxide | safe Rust | 54223 | 18 | 356 |
-| alice29.txt (152 KB) | level 9 | zlib-rs | Rust, `unsafe` + SIMD | 54226 | 29 | 705 |
-| lcet10.txt (426 KB) | level 1 | zlib | C | 174130 | 104 | 284 |
-| lcet10.txt (426 KB) | level 1 | **otf-compress** | safe Rust | 165494 | 47 | 177 |
+| alice29.txt (152 KB) | level 9 | zlib-rs | Rust, `unsafe` + SIMD | 54226 | 29 | 742 |
+| lcet10.txt (426 KB) | level 1 | zlib | C | 174130 | 104 | 285 |
+| lcet10.txt (426 KB) | level 1 | **otf-compress** | safe Rust | 158816 | 148 | 566 |
 | lcet10.txt (426 KB) | level 1 | miniz_oxide | safe Rust | 208646 | 130 | 314 |
-| lcet10.txt (426 KB) | level 1 | zlib-rs | Rust, `unsafe` + SIMD | 224097 | 246 | 642 |
+| lcet10.txt (426 KB) | level 1 | zlib-rs | Rust, `unsafe` + SIMD | 224097 | 249 | 692 |
 | lcet10.txt (426 KB) | level 6 | zlib | C | 144904 | 27 | 304 |
-| lcet10.txt (426 KB) | level 6 | **otf-compress** | safe Rust | 144716 | 17 | 219 |
-| lcet10.txt (426 KB) | level 6 | miniz_oxide | safe Rust | 144914 | 26 | 374 |
-| lcet10.txt (426 KB) | level 6 | zlib-rs | Rust, `unsafe` + SIMD | 145651 | 60 | 712 |
-| lcet10.txt (426 KB) | level 9 | zlib | C | 144439 | 20 | 297 |
-| lcet10.txt (426 KB) | level 9 | **otf-compress** | safe Rust | 144269 | 13 | 217 |
-| lcet10.txt (426 KB) | level 9 | miniz_oxide | safe Rust | 144444 | 21 | 375 |
-| lcet10.txt (426 KB) | level 9 | zlib-rs | Rust, `unsafe` + SIMD | 144381 | 28 | 738 |
+| lcet10.txt (426 KB) | level 6 | **otf-compress** | safe Rust | 144044 | 44 | 625 |
+| lcet10.txt (426 KB) | level 6 | miniz_oxide | safe Rust | 144914 | 26 | 372 |
+| lcet10.txt (426 KB) | level 6 | zlib-rs | Rust, `unsafe` + SIMD | 145651 | 60 | 769 |
+| lcet10.txt (426 KB) | level 9 | zlib | C | 144439 | 21 | 305 |
+| lcet10.txt (426 KB) | level 9 | **otf-compress** | safe Rust | 142376 | 28 | 628 |
+| lcet10.txt (426 KB) | level 9 | miniz_oxide | safe Rust | 144444 | 21 | 374 |
+| lcet10.txt (426 KB) | level 9 | zlib-rs | Rust, `unsafe` + SIMD | 144381 | 31 | 773 |
 | plrabn12.txt (481 KB) | level 1 | zlib | C | 228889 | 93 | 261 |
-| plrabn12.txt (481 KB) | level 1 | **otf-compress** | safe Rust | 221882 | 41 | 155 |
-| plrabn12.txt (481 KB) | level 1 | miniz_oxide | safe Rust | 264555 | 113 | 279 |
-| plrabn12.txt (481 KB) | level 1 | zlib-rs | Rust, `unsafe` + SIMD | 301326 | 198 | 563 |
-| plrabn12.txt (481 KB) | level 6 | zlib | C | 195261 | 20 | 265 |
-| plrabn12.txt (481 KB) | level 6 | **otf-compress** | safe Rust | 195604 | 13 | 194 |
-| plrabn12.txt (481 KB) | level 6 | miniz_oxide | safe Rust | 195423 | 19 | 322 |
-| plrabn12.txt (481 KB) | level 6 | zlib-rs | Rust, `unsafe` + SIMD | 196122 | 47 | 595 |
-| plrabn12.txt (481 KB) | level 9 | zlib | C | 194332 | 12 | 258 |
-| plrabn12.txt (481 KB) | level 9 | **otf-compress** | safe Rust | 194649 | 9 | 194 |
-| plrabn12.txt (481 KB) | level 9 | miniz_oxide | safe Rust | 194466 | 13 | 329 |
-| plrabn12.txt (481 KB) | level 9 | zlib-rs | Rust, `unsafe` + SIMD | 194775 | 23 | 602 |
-| mapsdatazrh (285 KB) | level 1 | zlib | C | 188101 | 66 | 289 |
-| mapsdatazrh (285 KB) | level 1 | **otf-compress** | safe Rust | 184202 | 36 | 154 |
-| mapsdatazrh (285 KB) | level 1 | miniz_oxide | safe Rust | 196898 | 175 | 331 |
-| mapsdatazrh (285 KB) | level 1 | zlib-rs | Rust, `unsafe` + SIMD | 202410 | 157 | 499 |
-| mapsdatazrh (285 KB) | level 6 | zlib | C | 180301 | 45 | 317 |
-| mapsdatazrh (285 KB) | level 6 | **otf-compress** | safe Rust | 180453 | 27 | 166 |
-| mapsdatazrh (285 KB) | level 6 | miniz_oxide | safe Rust | 180220 | 40 | 381 |
-| mapsdatazrh (285 KB) | level 6 | zlib-rs | Rust, `unsafe` + SIMD | 180546 | 62 | 559 |
-| mapsdatazrh (285 KB) | level 9 | zlib | C | 179975 | 38 | 317 |
-| mapsdatazrh (285 KB) | level 9 | **otf-compress** | safe Rust | 180270 | 24 | 168 |
-| mapsdatazrh (285 KB) | level 9 | miniz_oxide | safe Rust | 180049 | 36 | 385 |
-| mapsdatazrh (285 KB) | level 9 | zlib-rs | Rust, `unsafe` + SIMD | 180388 | 48 | 562 |
+| plrabn12.txt (481 KB) | level 1 | **otf-compress** | safe Rust | 210343 | 131 | 494 |
+| plrabn12.txt (481 KB) | level 1 | miniz_oxide | safe Rust | 264555 | 112 | 279 |
+| plrabn12.txt (481 KB) | level 1 | zlib-rs | Rust, `unsafe` + SIMD | 301326 | 201 | 594 |
+| plrabn12.txt (481 KB) | level 6 | zlib | C | 195261 | 20 | 260 |
+| plrabn12.txt (481 KB) | level 6 | **otf-compress** | safe Rust | 193786 | 35 | 521 |
+| plrabn12.txt (481 KB) | level 6 | miniz_oxide | safe Rust | 195423 | 19 | 329 |
+| plrabn12.txt (481 KB) | level 6 | zlib-rs | Rust, `unsafe` + SIMD | 196122 | 49 | 631 |
+| plrabn12.txt (481 KB) | level 9 | zlib | C | 194332 | 12 | 266 |
+| plrabn12.txt (481 KB) | level 9 | **otf-compress** | safe Rust | 192010 | 22 | 524 |
+| plrabn12.txt (481 KB) | level 9 | miniz_oxide | safe Rust | 194466 | 12 | 330 |
+| plrabn12.txt (481 KB) | level 9 | zlib-rs | Rust, `unsafe` + SIMD | 194775 | 23 | 601 |
+| mapsdatazrh (285 KB) | level 1 | zlib | C | 188101 | 69 | 288 |
+| mapsdatazrh (285 KB) | level 1 | **otf-compress** | safe Rust | 184142 | 118 | 406 |
+| mapsdatazrh (285 KB) | level 1 | miniz_oxide | safe Rust | 196898 | 166 | 334 |
+| mapsdatazrh (285 KB) | level 1 | zlib-rs | Rust, `unsafe` + SIMD | 202410 | 165 | 491 |
+| mapsdatazrh (285 KB) | level 6 | zlib | C | 180301 | 44 | 317 |
+| mapsdatazrh (285 KB) | level 6 | **otf-compress** | safe Rust | 179680 | 54 | 438 |
+| mapsdatazrh (285 KB) | level 6 | miniz_oxide | safe Rust | 180220 | 39 | 376 |
+| mapsdatazrh (285 KB) | level 6 | zlib-rs | Rust, `unsafe` + SIMD | 180546 | 62 | 561 |
+| mapsdatazrh (285 KB) | level 9 | zlib | C | 179975 | 39 | 312 |
+| mapsdatazrh (285 KB) | level 9 | **otf-compress** | safe Rust | 179352 | 44 | 446 |
+| mapsdatazrh (285 KB) | level 9 | miniz_oxide | safe Rust | 180049 | 36 | 379 |
+| mapsdatazrh (285 KB) | level 9 | zlib-rs | Rust, `unsafe` + SIMD | 180388 | 47 | 564 |
+| card, PNG rows (3024 KB) | level 1 | zlib | C | 152470 | 402 | 1067 |
+| card, PNG rows (3024 KB) | level 1 | **otf-compress** | safe Rust | 125023 | 866 | 2094 |
+| card, PNG rows (3024 KB) | level 1 | miniz_oxide | safe Rust | 166367 | 861 | 1525 |
+| card, PNG rows (3024 KB) | level 1 | zlib-rs | Rust, `unsafe` + SIMD | 182316 | 1366 | 2191 |
+| card, PNG rows (3024 KB) | level 6 | zlib | C | 116638 | 155 | 889 |
+| card, PNG rows (3024 KB) | level 6 | **otf-compress** | safe Rust | 112334 | 212 | 2539 |
+| card, PNG rows (3024 KB) | level 6 | miniz_oxide | safe Rust | 114159 | 184 | 1922 |
+| card, PNG rows (3024 KB) | level 6 | zlib-rs | Rust, `unsafe` + SIMD | 113177 | 269 | 3230 |
+| card, PNG rows (3024 KB) | level 9 | zlib | C | 112651 | 20 | 1027 |
+| card, PNG rows (3024 KB) | level 9 | **otf-compress** | safe Rust | 111405 | 88 | 2780 |
+| card, PNG rows (3024 KB) | level 9 | miniz_oxide | safe Rust | 114304 | 79 | 2152 |
+| card, PNG rows (3024 KB) | level 9 | zlib-rs | Rust, `unsafe` + SIMD | 107455 | 50 | 3426 |
+| photo, PNG rows (1573 KB) | level 1 | zlib | C | 712495 | 90 | 268 |
+| photo, PNG rows (1573 KB) | level 1 | **otf-compress** | safe Rust | 672024 | 146 | 412 |
+| photo, PNG rows (1573 KB) | level 1 | miniz_oxide | safe Rust | 779030 | 112 | 260 |
+| photo, PNG rows (1573 KB) | level 1 | zlib-rs | Rust, `unsafe` + SIMD | 1004420 | 228 | 529 |
+| photo, PNG rows (1573 KB) | level 6 | zlib | C | 640212 | 13 | 262 |
+| photo, PNG rows (1573 KB) | level 6 | **otf-compress** | safe Rust | 633896 | 28 | 494 |
+| photo, PNG rows (1573 KB) | level 6 | miniz_oxide | safe Rust | 640781 | 12 | 313 |
+| photo, PNG rows (1573 KB) | level 6 | zlib-rs | Rust, `unsafe` + SIMD | 640508 | 37 | 565 |
+| photo, PNG rows (1573 KB) | level 9 | zlib | C | 631348 | 4 | 268 |
+| photo, PNG rows (1573 KB) | level 9 | **otf-compress** | safe Rust | 625562 | 13 | 501 |
+| photo, PNG rows (1573 KB) | level 9 | miniz_oxide | safe Rust | 633371 | 6 | 321 |
+| photo, PNG rows (1573 KB) | level 9 | zlib-rs | Rust, `unsafe` + SIMD | 631964 | 10 | 569 |
+| screenshot, PNG rows (12382 KB) | level 1 | zlib | C | 460824 | 464 | 1520 |
+| screenshot, PNG rows (12382 KB) | level 1 | **otf-compress** | safe Rust | 390659 | 1048 | 2886 |
+| screenshot, PNG rows (12382 KB) | level 1 | miniz_oxide | safe Rust | 477419 | 1050 | 2167 |
+| screenshot, PNG rows (12382 KB) | level 1 | zlib-rs | Rust, `unsafe` + SIMD | 527947 | 2042 | 2881 |
+| screenshot, PNG rows (12382 KB) | level 6 | zlib | C | 386178 | 207 | 764 |
+| screenshot, PNG rows (12382 KB) | level 6 | **otf-compress** | safe Rust | 375690 | 311 | 3099 |
+| screenshot, PNG rows (12382 KB) | level 6 | miniz_oxide | safe Rust | 377737 | 225 | 2439 |
+| screenshot, PNG rows (12382 KB) | level 6 | zlib-rs | Rust, `unsafe` + SIMD | 377577 | 532 | 3355 |
+| screenshot, PNG rows (12382 KB) | level 9 | zlib | C | 377483 | 36 | 793 |
+| screenshot, PNG rows (12382 KB) | level 9 | **otf-compress** | safe Rust | 376334 | 147 | 3214 |
+| screenshot, PNG rows (12382 KB) | level 9 | miniz_oxide | safe Rust | 380028 | 72 | 2566 |
+| screenshot, PNG rows (12382 KB) | level 9 | zlib-rs | Rust, `unsafe` + SIMD | 376422 | 54 | 3575 |
+
+### zlib, every level
+
+Encoding only, ours beside `miniz_oxide`: the levels the table above leaves out too.
+
+| Input | Level | Size | `miniz_oxide` size | Encode MB/s | `miniz_oxide` encode MB/s |
+|---|---|---|---|---|---|
+| alice29.txt (152 KB) | 1 | 59652 | 76476 | 144 | 126 |
+| alice29.txt (152 KB) | 2 | 58329 | 62771 | 119 | 99 |
+| alice29.txt (152 KB) | 3 | 55965 | 57168 | 75 | 61 |
+| alice29.txt (152 KB) | 4 | 55185 | 56832 | 64 | 53 |
+| alice29.txt (152 KB) | 5 | 54552 | 55702 | 53 | 40 |
+| alice29.txt (152 KB) | 6 | 54071 | 54446 | 42 | 24 |
+| alice29.txt (152 KB) | 7 | 53646 | 54289 | 32 | 21 |
+| alice29.txt (152 KB) | 8 | 53553 | 54227 | 28 | 18 |
+| alice29.txt (152 KB) | 9 | 53507 | 54223 | 25 | 18 |
+| lcet10.txt (426 KB) | 1 | 158816 | 208646 | 151 | 128 |
+| lcet10.txt (426 KB) | 2 | 154723 | 167335 | 124 | 104 |
+| lcet10.txt (426 KB) | 3 | 148212 | 151103 | 79 | 63 |
+| lcet10.txt (426 KB) | 4 | 146273 | 150041 | 67 | 55 |
+| lcet10.txt (426 KB) | 5 | 144876 | 147381 | 55 | 42 |
+| lcet10.txt (426 KB) | 6 | 144044 | 144914 | 45 | 26 |
+| lcet10.txt (426 KB) | 7 | 142716 | 144568 | 35 | 23 |
+| lcet10.txt (426 KB) | 8 | 142483 | 144455 | 31 | 21 |
+| lcet10.txt (426 KB) | 9 | 142376 | 144444 | 28 | 21 |
+| plrabn12.txt (481 KB) | 1 | 210343 | 264555 | 134 | 111 |
+| plrabn12.txt (481 KB) | 2 | 206411 | 223730 | 111 | 89 |
+| plrabn12.txt (481 KB) | 3 | 199902 | 204831 | 66 | 52 |
+| plrabn12.txt (481 KB) | 4 | 197382 | 203951 | 56 | 45 |
+| plrabn12.txt (481 KB) | 5 | 195382 | 199786 | 46 | 33 |
+| plrabn12.txt (481 KB) | 6 | 193786 | 195423 | 36 | 19 |
+| plrabn12.txt (481 KB) | 7 | 192443 | 194802 | 28 | 16 |
+| plrabn12.txt (481 KB) | 8 | 192114 | 194549 | 24 | 14 |
+| plrabn12.txt (481 KB) | 9 | 192010 | 194466 | 22 | 13 |
+| mapsdatazrh (285 KB) | 1 | 184142 | 196898 | 121 | 175 |
+| mapsdatazrh (285 KB) | 2 | 182217 | 183600 | 115 | 61 |
+| mapsdatazrh (285 KB) | 3 | 180502 | 182070 | 63 | 52 |
+| mapsdatazrh (285 KB) | 4 | 180137 | 180985 | 61 | 50 |
+| mapsdatazrh (285 KB) | 5 | 179873 | 180681 | 58 | 47 |
+| mapsdatazrh (285 KB) | 6 | 179680 | 180220 | 55 | 41 |
+| mapsdatazrh (285 KB) | 7 | 179432 | 180093 | 50 | 39 |
+| mapsdatazrh (285 KB) | 8 | 179351 | 180053 | 47 | 37 |
+| mapsdatazrh (285 KB) | 9 | 179352 | 180049 | 44 | 36 |
+| card, PNG rows (3024 KB) | 1 | 125023 | 166367 | 915 | 939 |
+| card, PNG rows (3024 KB) | 2 | 122365 | 126846 | 610 | 400 |
+| card, PNG rows (3024 KB) | 3 | 117157 | 119569 | 346 | 334 |
+| card, PNG rows (3024 KB) | 4 | 115665 | 118988 | 327 | 317 |
+| card, PNG rows (3024 KB) | 5 | 113835 | 116593 | 286 | 288 |
+| card, PNG rows (3024 KB) | 6 | 112334 | 114159 | 225 | 195 |
+| card, PNG rows (3024 KB) | 7 | 111577 | 113963 | 175 | 147 |
+| card, PNG rows (3024 KB) | 8 | 111285 | 114305 | 130 | 104 |
+| card, PNG rows (3024 KB) | 9 | 111405 | 114304 | 91 | 81 |
+| photo, PNG rows (1573 KB) | 1 | 672024 | 779030 | 149 | 115 |
+| photo, PNG rows (1573 KB) | 2 | 667284 | 693718 | 117 | 93 |
+| photo, PNG rows (1573 KB) | 3 | 656509 | 672588 | 67 | 49 |
+| photo, PNG rows (1573 KB) | 4 | 648788 | 667242 | 55 | 43 |
+| photo, PNG rows (1573 KB) | 5 | 641339 | 657241 | 41 | 29 |
+| photo, PNG rows (1573 KB) | 6 | 633896 | 640781 | 27 | 12 |
+| photo, PNG rows (1573 KB) | 7 | 628700 | 636159 | 20 | 8 |
+| photo, PNG rows (1573 KB) | 8 | 626578 | 633992 | 16 | 7 |
+| photo, PNG rows (1573 KB) | 9 | 625562 | 633371 | 13 | 6 |
+| screenshot, PNG rows (12382 KB) | 1 | 390659 | 477419 | 1086 | 1064 |
+| screenshot, PNG rows (12382 KB) | 2 | 381979 | 388866 | 936 | 423 |
+| screenshot, PNG rows (12382 KB) | 3 | 375659 | 389082 | 394 | 368 |
+| screenshot, PNG rows (12382 KB) | 4 | 375707 | 376411 | 385 | 367 |
+| screenshot, PNG rows (12382 KB) | 5 | 375998 | 376829 | 366 | 343 |
+| screenshot, PNG rows (12382 KB) | 6 | 375690 | 377737 | 320 | 230 |
+| screenshot, PNG rows (12382 KB) | 7 | 375613 | 377818 | 275 | 161 |
+| screenshot, PNG rows (12382 KB) | 8 | 375900 | 380552 | 211 | 100 |
+| screenshot, PNG rows (12382 KB) | 9 | 376334 | 380028 | 148 | 73 |
 
 ### Zstandard
 
@@ -150,54 +307,90 @@ Decoders decode libzstd's stream at each level. `ruzstd`'s encoder implements on
 
 | Input | Setting | Implementation | Kind | Size | Encode MB/s | Decode MB/s |
 |---|---|---|---|---|---|---|
-| alice29.txt (152 KB) | level 1 | libzstd | C | 59657 | 271 | 1094 |
-| alice29.txt (152 KB) | level 1 | **otf-compress** | safe Rust | 60969 | 60 | 252 |
-| alice29.txt (152 KB) | level 1 | ruzstd | Rust, some `unsafe` | 70657 | 57 | 205 |
-| alice29.txt (152 KB) | level 3 | libzstd | C | 56970 | 181 | 853 |
-| alice29.txt (152 KB) | level 3 | **otf-compress** | safe Rust | 56878 | 43 | 237 |
-| alice29.txt (152 KB) | level 3 | ruzstd | Rust, some `unsafe` | — | — | 202 |
-| alice29.txt (152 KB) | level 9 | libzstd | C | 52188 | 37 | 996 |
-| alice29.txt (152 KB) | level 9 | **otf-compress** | safe Rust | 52480 | 19 | 267 |
+| alice29.txt (152 KB) | level 1 | libzstd | C | 59657 | 272 | 1095 |
+| alice29.txt (152 KB) | level 1 | **otf-compress** | safe Rust | 60969 | 67 | 554 |
+| alice29.txt (152 KB) | level 1 | ruzstd | Rust, some `unsafe` | 70657 | 58 | 206 |
+| alice29.txt (152 KB) | level 3 | libzstd | C | 56970 | 184 | 854 |
+| alice29.txt (152 KB) | level 3 | **otf-compress** | safe Rust | 56878 | 59 | 472 |
+| alice29.txt (152 KB) | level 3 | ruzstd | Rust, some `unsafe` | — | — | 199 |
+| alice29.txt (152 KB) | level 9 | libzstd | C | 52188 | 38 | 997 |
+| alice29.txt (152 KB) | level 9 | **otf-compress** | safe Rust | 52480 | 20 | 546 |
 | alice29.txt (152 KB) | level 9 | ruzstd | Rust, some `unsafe` | — | — | 216 |
-| alice29.txt (152 KB) | level 19 | libzstd | C | 49211 | 4 | 909 |
-| alice29.txt (152 KB) | level 19 | **otf-compress** | safe Rust | 52228 | 11 | 263 |
-| alice29.txt (152 KB) | level 19 | ruzstd | Rust, some `unsafe` | — | — | 214 |
-| lcet10.txt (426 KB) | level 1 | libzstd | C | 158520 | 298 | 1288 |
-| lcet10.txt (426 KB) | level 1 | **otf-compress** | safe Rust | 158874 | 70 | 294 |
-| lcet10.txt (426 KB) | level 1 | ruzstd | Rust, some `unsafe` | 191078 | 60 | 220 |
-| lcet10.txt (426 KB) | level 3 | libzstd | C | 141024 | 184 | 1069 |
-| lcet10.txt (426 KB) | level 3 | **otf-compress** | safe Rust | 145814 | 57 | 286 |
-| lcet10.txt (426 KB) | level 3 | ruzstd | Rust, some `unsafe` | — | — | 214 |
-| lcet10.txt (426 KB) | level 9 | libzstd | C | 130048 | 53 | 1121 |
-| lcet10.txt (426 KB) | level 9 | **otf-compress** | safe Rust | 130927 | 14 | 315 |
-| lcet10.txt (426 KB) | level 9 | ruzstd | Rust, some `unsafe` | — | — | 241 |
-| lcet10.txt (426 KB) | level 19 | libzstd | C | 121336 | 5 | 1049 |
-| lcet10.txt (426 KB) | level 19 | **otf-compress** | safe Rust | 129721 | 7 | 320 |
-| lcet10.txt (426 KB) | level 19 | ruzstd | Rust, some `unsafe` | — | — | 250 |
-| plrabn12.txt (481 KB) | level 1 | libzstd | C | 217841 | 284 | 1273 |
-| plrabn12.txt (481 KB) | level 1 | **otf-compress** | safe Rust | 211616 | 60 | 255 |
-| plrabn12.txt (481 KB) | level 1 | ruzstd | Rust, some `unsafe` | 245837 | 56 | 196 |
-| plrabn12.txt (481 KB) | level 3 | libzstd | C | 191684 | 155 | 899 |
-| plrabn12.txt (481 KB) | level 3 | **otf-compress** | safe Rust | 199073 | 50 | 239 |
-| plrabn12.txt (481 KB) | level 3 | ruzstd | Rust, some `unsafe` | — | — | 186 |
-| plrabn12.txt (481 KB) | level 9 | libzstd | C | 179363 | 44 | 999 |
-| plrabn12.txt (481 KB) | level 9 | **otf-compress** | safe Rust | 180957 | 11 | 249 |
-| plrabn12.txt (481 KB) | level 9 | ruzstd | Rust, some `unsafe` | — | — | 202 |
-| plrabn12.txt (481 KB) | level 19 | libzstd | C | 167438 | 5 | 882 |
-| plrabn12.txt (481 KB) | level 19 | **otf-compress** | safe Rust | 178753 | 5 | 265 |
-| plrabn12.txt (481 KB) | level 19 | ruzstd | Rust, some `unsafe` | — | — | 205 |
-| mapsdatazrh (285 KB) | level 1 | libzstd | C | 181194 | 393 | 1293 |
-| mapsdatazrh (285 KB) | level 1 | **otf-compress** | safe Rust | 175234 | 51 | 310 |
-| mapsdatazrh (285 KB) | level 1 | ruzstd | Rust, some `unsafe` | 194430 | 57 | 238 |
-| mapsdatazrh (285 KB) | level 3 | libzstd | C | 174049 | 249 | 1220 |
-| mapsdatazrh (285 KB) | level 3 | **otf-compress** | safe Rust | 173405 | 47 | 302 |
-| mapsdatazrh (285 KB) | level 3 | ruzstd | Rust, some `unsafe` | — | — | 240 |
-| mapsdatazrh (285 KB) | level 9 | libzstd | C | 170656 | 89 | 1315 |
-| mapsdatazrh (285 KB) | level 9 | **otf-compress** | safe Rust | 170350 | 39 | 314 |
-| mapsdatazrh (285 KB) | level 9 | ruzstd | Rust, some `unsafe` | — | — | 252 |
-| mapsdatazrh (285 KB) | level 19 | libzstd | C | 167485 | 6 | 1085 |
-| mapsdatazrh (285 KB) | level 19 | **otf-compress** | safe Rust | 170299 | 27 | 273 |
-| mapsdatazrh (285 KB) | level 19 | ruzstd | Rust, some `unsafe` | — | — | 222 |
+| alice29.txt (152 KB) | level 19 | libzstd | C | 49211 | 4 | 910 |
+| alice29.txt (152 KB) | level 19 | **otf-compress** | safe Rust | 52228 | 11 | 492 |
+| alice29.txt (152 KB) | level 19 | ruzstd | Rust, some `unsafe` | — | — | 215 |
+| lcet10.txt (426 KB) | level 1 | libzstd | C | 158520 | 304 | 1292 |
+| lcet10.txt (426 KB) | level 1 | **otf-compress** | safe Rust | 158843 | 75 | 635 |
+| lcet10.txt (426 KB) | level 1 | ruzstd | Rust, some `unsafe` | 191078 | 63 | 221 |
+| lcet10.txt (426 KB) | level 3 | libzstd | C | 141024 | 198 | 1073 |
+| lcet10.txt (426 KB) | level 3 | **otf-compress** | safe Rust | 145749 | 65 | 581 |
+| lcet10.txt (426 KB) | level 3 | ruzstd | Rust, some `unsafe` | — | — | 228 |
+| lcet10.txt (426 KB) | level 9 | libzstd | C | 130048 | 54 | 1175 |
+| lcet10.txt (426 KB) | level 9 | **otf-compress** | safe Rust | 130884 | 15 | 638 |
+| lcet10.txt (426 KB) | level 9 | ruzstd | Rust, some `unsafe` | — | — | 242 |
+| lcet10.txt (426 KB) | level 19 | libzstd | C | 121336 | 5 | 1065 |
+| lcet10.txt (426 KB) | level 19 | **otf-compress** | safe Rust | 129681 | 7 | 578 |
+| lcet10.txt (426 KB) | level 19 | ruzstd | Rust, some `unsafe` | — | — | 246 |
+| plrabn12.txt (481 KB) | level 1 | libzstd | C | 217841 | 291 | 1282 |
+| plrabn12.txt (481 KB) | level 1 | **otf-compress** | safe Rust | 211619 | 65 | 579 |
+| plrabn12.txt (481 KB) | level 1 | ruzstd | Rust, some `unsafe` | 245837 | 57 | 198 |
+| plrabn12.txt (481 KB) | level 3 | libzstd | C | 191684 | 161 | 929 |
+| plrabn12.txt (481 KB) | level 3 | **otf-compress** | safe Rust | 199073 | 55 | 503 |
+| plrabn12.txt (481 KB) | level 3 | ruzstd | Rust, some `unsafe` | — | — | 192 |
+| plrabn12.txt (481 KB) | level 9 | libzstd | C | 179363 | 47 | 1006 |
+| plrabn12.txt (481 KB) | level 9 | **otf-compress** | safe Rust | 180957 | 11 | 543 |
+| plrabn12.txt (481 KB) | level 9 | ruzstd | Rust, some `unsafe` | — | — | 204 |
+| plrabn12.txt (481 KB) | level 19 | libzstd | C | 167438 | 5 | 910 |
+| plrabn12.txt (481 KB) | level 19 | **otf-compress** | safe Rust | 178753 | 5 | 493 |
+| plrabn12.txt (481 KB) | level 19 | ruzstd | Rust, some `unsafe` | — | — | 208 |
+| mapsdatazrh (285 KB) | level 1 | libzstd | C | 181194 | 394 | 1298 |
+| mapsdatazrh (285 KB) | level 1 | **otf-compress** | safe Rust | 175198 | 53 | 646 |
+| mapsdatazrh (285 KB) | level 1 | ruzstd | Rust, some `unsafe` | 194430 | 57 | 243 |
+| mapsdatazrh (285 KB) | level 3 | libzstd | C | 174049 | 250 | 1216 |
+| mapsdatazrh (285 KB) | level 3 | **otf-compress** | safe Rust | 173370 | 48 | 608 |
+| mapsdatazrh (285 KB) | level 3 | ruzstd | Rust, some `unsafe` | — | — | 239 |
+| mapsdatazrh (285 KB) | level 9 | libzstd | C | 170656 | 90 | 1313 |
+| mapsdatazrh (285 KB) | level 9 | **otf-compress** | safe Rust | 170311 | 39 | 666 |
+| mapsdatazrh (285 KB) | level 9 | ruzstd | Rust, some `unsafe` | — | — | 251 |
+| mapsdatazrh (285 KB) | level 19 | libzstd | C | 167485 | 6 | 1083 |
+| mapsdatazrh (285 KB) | level 19 | **otf-compress** | safe Rust | 170249 | 28 | 575 |
+| mapsdatazrh (285 KB) | level 19 | ruzstd | Rust, some `unsafe` | — | — | 220 |
+| card, PNG rows (3024 KB) | level 1 | libzstd | C | 122725 | 1538 | 3368 |
+| card, PNG rows (3024 KB) | level 1 | **otf-compress** | safe Rust | 123985 | 298 | 2036 |
+| card, PNG rows (3024 KB) | level 1 | ruzstd | Rust, some `unsafe` | 278206 | 164 | 686 |
+| card, PNG rows (3024 KB) | level 3 | libzstd | C | 121623 | 1340 | 3302 |
+| card, PNG rows (3024 KB) | level 3 | **otf-compress** | safe Rust | 117898 | 271 | 2029 |
+| card, PNG rows (3024 KB) | level 3 | ruzstd | Rust, some `unsafe` | — | — | 743 |
+| card, PNG rows (3024 KB) | level 9 | libzstd | C | 106517 | 223 | 4873 |
+| card, PNG rows (3024 KB) | level 9 | **otf-compress** | safe Rust | 106221 | 89 | 2946 |
+| card, PNG rows (3024 KB) | level 9 | ruzstd | Rust, some `unsafe` | — | — | 540 |
+| card, PNG rows (3024 KB) | level 19 | libzstd | C | 96042 | 6 | 5521 |
+| card, PNG rows (3024 KB) | level 19 | **otf-compress** | safe Rust | 103569 | 19 | 3188 |
+| card, PNG rows (3024 KB) | level 19 | ruzstd | Rust, some `unsafe` | — | — | 969 |
+| photo, PNG rows (1573 KB) | level 1 | libzstd | C | 651521 | 290 | 1154 |
+| photo, PNG rows (1573 KB) | level 1 | **otf-compress** | safe Rust | 673151 | 61 | 544 |
+| photo, PNG rows (1573 KB) | level 1 | ruzstd | Rust, some `unsafe` | 821034 | 61 | 197 |
+| photo, PNG rows (1573 KB) | level 3 | libzstd | C | 649433 | 159 | 874 |
+| photo, PNG rows (1573 KB) | level 3 | **otf-compress** | safe Rust | 662996 | 53 | 477 |
+| photo, PNG rows (1573 KB) | level 3 | ruzstd | Rust, some `unsafe` | — | — | 189 |
+| photo, PNG rows (1573 KB) | level 9 | libzstd | C | 614892 | 42 | 941 |
+| photo, PNG rows (1573 KB) | level 9 | **otf-compress** | safe Rust | 622306 | 8 | 512 |
+| photo, PNG rows (1573 KB) | level 9 | ruzstd | Rust, some `unsafe` | — | — | 195 |
+| photo, PNG rows (1573 KB) | level 19 | libzstd | C | 571241 | 4 | 954 |
+| photo, PNG rows (1573 KB) | level 19 | **otf-compress** | safe Rust | 607893 | 2 | 516 |
+| photo, PNG rows (1573 KB) | level 19 | ruzstd | Rust, some `unsafe` | — | — | 206 |
+| screenshot, PNG rows (12382 KB) | level 1 | libzstd | C | 305207 | 2536 | 6323 |
+| screenshot, PNG rows (12382 KB) | level 1 | **otf-compress** | safe Rust | 279393 | 356 | 4189 |
+| screenshot, PNG rows (12382 KB) | level 1 | ruzstd | Rust, some `unsafe` | 639058 | 184 | 899 |
+| screenshot, PNG rows (12382 KB) | level 3 | libzstd | C | 209277 | 2629 | 6810 |
+| screenshot, PNG rows (12382 KB) | level 3 | **otf-compress** | safe Rust | 198546 | 365 | 4791 |
+| screenshot, PNG rows (12382 KB) | level 3 | ruzstd | Rust, some `unsafe` | — | — | 1027 |
+| screenshot, PNG rows (12382 KB) | level 9 | libzstd | C | 155502 | 623 | 8451 |
+| screenshot, PNG rows (12382 KB) | level 9 | **otf-compress** | safe Rust | 148449 | 255 | 6321 |
+| screenshot, PNG rows (12382 KB) | level 9 | ruzstd | Rust, some `unsafe` | — | — | 391 |
+| screenshot, PNG rows (12382 KB) | level 19 | libzstd | C | 137149 | 24 | 10457 |
+| screenshot, PNG rows (12382 KB) | level 19 | **otf-compress** | safe Rust | 138536 | 106 | 6910 |
+| screenshot, PNG rows (12382 KB) | level 19 | ruzstd | Rust, some `unsafe` | — | — | 1297 |
 
 ### Zstandard with a dictionary
 
@@ -224,49 +417,66 @@ more than their 2,377: each frame is too small to compress on its own.
 
 ### Brotli
 
-Decoders decode Google's C Brotli stream at each quality (window 22). Ours wraps Dropbox's Rust port, so those two rows are a check that the wrapper costs nothing.
+Decoders decode Google's C Brotli stream at each quality (window 22). Our
+decoder is our own; our encoder is Dropbox's Rust port, so for encoding those two
+rows are a check that wrapping it costs nothing.
 
 | Input | Setting | Implementation | Kind | Size | Encode MB/s | Decode MB/s |
 |---|---|---|---|---|---|---|
-| alice29.txt (152 KB) | quality 5 | Google brotli | C | 52809 | 39 | 435 |
-| alice29.txt (152 KB) | quality 5 | **otf-compress** | safe Rust | 52808 | 30 | 422 |
-| alice29.txt (152 KB) | quality 5 | brotli (Dropbox) | safe Rust | 52808 | 30 | 414 |
+| alice29.txt (152 KB) | quality 5 | Google brotli | C | 52809 | 38 | 435 |
+| alice29.txt (152 KB) | quality 5 | **otf-compress** | safe Rust | 52808 | 29 | 405 |
+| alice29.txt (152 KB) | quality 5 | brotli (Dropbox) | safe Rust | 52808 | 30 | 458 |
 | alice29.txt (152 KB) | quality 11 | Google brotli | C | 46487 | 1 | 380 |
-| alice29.txt (152 KB) | quality 11 | **otf-compress** | safe Rust | 46493 | 1 | 373 |
-| alice29.txt (152 KB) | quality 11 | brotli (Dropbox) | safe Rust | 46493 | 1 | 369 |
-| lcet10.txt (426 KB) | quality 5 | Google brotli | C | 133991 | 39 | 483 |
-| lcet10.txt (426 KB) | quality 5 | **otf-compress** | safe Rust | 133997 | 32 | 491 |
-| lcet10.txt (426 KB) | quality 5 | brotli (Dropbox) | safe Rust | 133997 | 32 | 478 |
-| lcet10.txt (426 KB) | quality 11 | Google brotli | C | 113416 | 1 | 434 |
-| lcet10.txt (426 KB) | quality 11 | **otf-compress** | safe Rust | 113445 | 1 | 432 |
-| lcet10.txt (426 KB) | quality 11 | brotli (Dropbox) | safe Rust | 113445 | 1 | 428 |
-| plrabn12.txt (481 KB) | quality 5 | Google brotli | C | 186038 | 34 | 417 |
-| plrabn12.txt (481 KB) | quality 5 | **otf-compress** | safe Rust | 186038 | 26 | 413 |
-| plrabn12.txt (481 KB) | quality 5 | brotli (Dropbox) | safe Rust | 186038 | 26 | 403 |
-| plrabn12.txt (481 KB) | quality 11 | Google brotli | C | 163267 | 1 | 379 |
-| plrabn12.txt (481 KB) | quality 11 | **otf-compress** | safe Rust | 163158 | 1 | 380 |
-| plrabn12.txt (481 KB) | quality 11 | brotli (Dropbox) | safe Rust | 163158 | 1 | 384 |
-| mapsdatazrh (285 KB) | quality 5 | Google brotli | C | 167912 | 58 | 308 |
-| mapsdatazrh (285 KB) | quality 5 | **otf-compress** | safe Rust | 167913 | 35 | 299 |
+| alice29.txt (152 KB) | quality 11 | **otf-compress** | safe Rust | 46493 | 1 | 383 |
+| alice29.txt (152 KB) | quality 11 | brotli (Dropbox) | safe Rust | 46493 | 1 | 387 |
+| lcet10.txt (426 KB) | quality 5 | Google brotli | C | 133991 | 41 | 503 |
+| lcet10.txt (426 KB) | quality 5 | **otf-compress** | safe Rust | 133997 | 31 | 481 |
+| lcet10.txt (426 KB) | quality 5 | brotli (Dropbox) | safe Rust | 133997 | 33 | 529 |
+| lcet10.txt (426 KB) | quality 11 | Google brotli | C | 113416 | 1 | 438 |
+| lcet10.txt (426 KB) | quality 11 | **otf-compress** | safe Rust | 113445 | 1 | 464 |
+| lcet10.txt (426 KB) | quality 11 | brotli (Dropbox) | safe Rust | 113445 | 1 | 442 |
+| plrabn12.txt (481 KB) | quality 5 | Google brotli | C | 186038 | 35 | 416 |
+| plrabn12.txt (481 KB) | quality 5 | **otf-compress** | safe Rust | 186038 | 25 | 398 |
+| plrabn12.txt (481 KB) | quality 5 | brotli (Dropbox) | safe Rust | 186038 | 26 | 444 |
+| plrabn12.txt (481 KB) | quality 11 | Google brotli | C | 163267 | 1 | 395 |
+| plrabn12.txt (481 KB) | quality 11 | **otf-compress** | safe Rust | 163158 | 1 | 386 |
+| plrabn12.txt (481 KB) | quality 11 | brotli (Dropbox) | safe Rust | 163158 | 1 | 406 |
+| mapsdatazrh (285 KB) | quality 5 | Google brotli | C | 167912 | 60 | 312 |
+| mapsdatazrh (285 KB) | quality 5 | **otf-compress** | safe Rust | 167913 | 36 | 314 |
 | mapsdatazrh (285 KB) | quality 5 | brotli (Dropbox) | safe Rust | 167913 | 36 | 287 |
-| mapsdatazrh (285 KB) | quality 11 | Google brotli | C | 159339 | 1 | 216 |
-| mapsdatazrh (285 KB) | quality 11 | **otf-compress** | safe Rust | 159647 | 1 | 239 |
-| mapsdatazrh (285 KB) | quality 11 | brotli (Dropbox) | safe Rust | 159647 | 1 | 233 |
+| mapsdatazrh (285 KB) | quality 11 | Google brotli | C | 159339 | 1 | 213 |
+| mapsdatazrh (285 KB) | quality 11 | **otf-compress** | safe Rust | 159647 | 1 | 219 |
+| mapsdatazrh (285 KB) | quality 11 | brotli (Dropbox) | safe Rust | 159647 | 1 | 232 |
+| card, PNG rows (3024 KB) | quality 5 | Google brotli | C | 104811 | 202 | 2247 |
+| card, PNG rows (3024 KB) | quality 5 | **otf-compress** | safe Rust | 106217 | 131 | 2862 |
+| card, PNG rows (3024 KB) | quality 5 | brotli (Dropbox) | safe Rust | 106217 | 126 | 2683 |
+| photo, PNG rows (1573 KB) | quality 5 | Google brotli | C | 617526 | 34 | 397 |
+| photo, PNG rows (1573 KB) | quality 5 | **otf-compress** | safe Rust | 636056 | 19 | 400 |
+| photo, PNG rows (1573 KB) | quality 5 | brotli (Dropbox) | safe Rust | 636056 | 18 | 423 |
+| screenshot, PNG rows (12382 KB) | quality 5 | Google brotli | C | 145325 | 344 | 2608 |
+| screenshot, PNG rows (12382 KB) | quality 5 | **otf-compress** | safe Rust | 145346 | 158 | 6580 |
+| screenshot, PNG rows (12382 KB) | quality 5 | brotli (Dropbox) | safe Rust | 145346 | 153 | 5348 |
 
 ### Snappy (raw)
 
-Decoders decode our stream, which is byte for byte that of libsnappy 1.2's portable build (C++), as `tests/reference_snappy.rs` checks; `snap` is the main Rust implementation.
+Decoders decode our stream, which is byte for byte libsnappy's (C++), as `tests/reference_snappy.rs` checks; `snap` is the main Rust implementation.
 
 | Input | Setting | Implementation | Kind | Size | Encode MB/s | Decode MB/s |
 |---|---|---|---|---|---|---|
-| alice29.txt (152 KB) | — | **otf-compress** | safe Rust | 86727 | 332 | 451 |
-| alice29.txt (152 KB) | — | snap | Rust, `unsafe` | 88034 | 390 | 1225 |
-| lcet10.txt (426 KB) | — | **otf-compress** | safe Rust | 231733 | 348 | 473 |
-| lcet10.txt (426 KB) | — | snap | Rust, `unsafe` | 234661 | 409 | 1283 |
-| plrabn12.txt (481 KB) | — | **otf-compress** | safe Rust | 314741 | 287 | 411 |
-| plrabn12.txt (481 KB) | — | snap | Rust, `unsafe` | 319267 | 336 | 1055 |
-| mapsdatazrh (285 KB) | — | **otf-compress** | safe Rust | 224966 | 981 | 2019 |
-| mapsdatazrh (285 KB) | — | snap | Rust, `unsafe` | 226506 | 1239 | 4253 |
+| alice29.txt (152 KB) | — | **otf-compress** | safe Rust | 86727 | 333 | 916 |
+| alice29.txt (152 KB) | — | snap | Rust, `unsafe` | 88034 | 390 | 1227 |
+| lcet10.txt (426 KB) | — | **otf-compress** | safe Rust | 231733 | 350 | 965 |
+| lcet10.txt (426 KB) | — | snap | Rust, `unsafe` | 234661 | 410 | 1289 |
+| plrabn12.txt (481 KB) | — | **otf-compress** | safe Rust | 314741 | 286 | 788 |
+| plrabn12.txt (481 KB) | — | snap | Rust, `unsafe` | 319267 | 339 | 1052 |
+| mapsdatazrh (285 KB) | — | **otf-compress** | safe Rust | 224966 | 965 | 3584 |
+| mapsdatazrh (285 KB) | — | snap | Rust, `unsafe` | 226506 | 1244 | 4195 |
+| card, PNG rows (3024 KB) | — | **otf-compress** | safe Rust | 265652 | 2455 | 3084 |
+| card, PNG rows (3024 KB) | — | snap | Rust, `unsafe` | 266532 | 2728 | 3230 |
+| photo, PNG rows (1573 KB) | — | **otf-compress** | safe Rust | 968884 | 338 | 781 |
+| photo, PNG rows (1573 KB) | — | snap | Rust, `unsafe` | 1017861 | 371 | 1075 |
+| screenshot, PNG rows (12382 KB) | — | **otf-compress** | safe Rust | 960320 | 3525 | 4045 |
+| screenshot, PNG rows (12382 KB) | — | snap | Rust, `unsafe` | 961048 | 3970 | 3421 |
 
 ### LZ4 (block)
 
@@ -274,34 +484,55 @@ Decoders decode our block. At level 1 it is byte for byte liblz4's `LZ4_compress
 
 | Input | Setting | Implementation | Kind | Size | Encode MB/s | Decode MB/s |
 |---|---|---|---|---|---|---|
-| alice29.txt (152 KB) | level 1 | **otf-compress** | safe Rust | 88699 | 279 | 1261 |
-| alice29.txt (152 KB) | level 1 | liblz4 | C | 88699 | 441 | 3623 |
-| alice29.txt (152 KB) | level 1 | lz4_flex | safe Rust | 88687 | 316 | 1958 |
-| alice29.txt (152 KB) | level 9 | **otf-compress** | safe Rust | 64682 | 18 | 1116 |
-| alice29.txt (152 KB) | level 9 | liblz4 | C | 63673 | 28 | 3296 |
-| alice29.txt (152 KB) | level 12 | **otf-compress** | safe Rust | 64636 | 16 | 1117 |
-| alice29.txt (152 KB) | level 12 | liblz4 | C | 62953 | 14 | 3297 |
-| lcet10.txt (426 KB) | level 1 | **otf-compress** | safe Rust | 233213 | 286 | 1284 |
-| lcet10.txt (426 KB) | level 1 | liblz4 | C | 233213 | 444 | 3585 |
-| lcet10.txt (426 KB) | level 1 | lz4_flex | safe Rust | 233284 | 324 | 1967 |
-| lcet10.txt (426 KB) | level 9 | **otf-compress** | safe Rust | 168657 | 19 | 1133 |
-| lcet10.txt (426 KB) | level 9 | liblz4 | C | 165788 | 29 | 3429 |
-| lcet10.txt (426 KB) | level 12 | **otf-compress** | safe Rust | 168507 | 16 | 1163 |
-| lcet10.txt (426 KB) | level 12 | liblz4 | C | 164123 | 15 | 3429 |
-| plrabn12.txt (481 KB) | level 1 | **otf-compress** | safe Rust | 325589 | 246 | 1256 |
-| plrabn12.txt (481 KB) | level 1 | liblz4 | C | 325589 | 423 | 3519 |
-| plrabn12.txt (481 KB) | level 1 | lz4_flex | safe Rust | 325565 | 299 | 1982 |
-| plrabn12.txt (481 KB) | level 9 | **otf-compress** | safe Rust | 230882 | 15 | 974 |
-| plrabn12.txt (481 KB) | level 9 | liblz4 | C | 227457 | 20 | 3066 |
-| plrabn12.txt (481 KB) | level 12 | **otf-compress** | safe Rust | 230703 | 14 | 788 |
-| plrabn12.txt (481 KB) | level 12 | liblz4 | C | 224655 | 13 | 3068 |
-| mapsdatazrh (285 KB) | level 1 | **otf-compress** | safe Rust | 205715 | 408 | 2901 |
-| mapsdatazrh (285 KB) | level 1 | liblz4 | C | 205715 | 859 | 5516 |
-| mapsdatazrh (285 KB) | level 1 | lz4_flex | safe Rust | 206608 | 585 | 3140 |
-| mapsdatazrh (285 KB) | level 9 | **otf-compress** | safe Rust | 181972 | 35 | 2577 |
-| mapsdatazrh (285 KB) | level 9 | liblz4 | C | 181636 | 54 | 5336 |
-| mapsdatazrh (285 KB) | level 12 | **otf-compress** | safe Rust | 181946 | 34 | 2571 |
-| mapsdatazrh (285 KB) | level 12 | liblz4 | C | 181504 | 30 | 5443 |
+| alice29.txt (152 KB) | level 1 | **otf-compress** | safe Rust | 88699 | 278 | 2216 |
+| alice29.txt (152 KB) | level 1 | liblz4 | C | 88699 | 457 | 3686 |
+| alice29.txt (152 KB) | level 1 | lz4_flex | safe Rust | 88687 | 332 | 2037 |
+| alice29.txt (152 KB) | level 9 | **otf-compress** | safe Rust | 64682 | 18 | 1997 |
+| alice29.txt (152 KB) | level 9 | liblz4 | C | 63673 | 29 | 3344 |
+| alice29.txt (152 KB) | level 12 | **otf-compress** | safe Rust | 64636 | 16 | 2002 |
+| alice29.txt (152 KB) | level 12 | liblz4 | C | 62953 | 15 | 3345 |
+| lcet10.txt (426 KB) | level 1 | **otf-compress** | safe Rust | 233213 | 289 | 2207 |
+| lcet10.txt (426 KB) | level 1 | liblz4 | C | 233213 | 458 | 3649 |
+| lcet10.txt (426 KB) | level 1 | lz4_flex | safe Rust | 233284 | 340 | 2018 |
+| lcet10.txt (426 KB) | level 9 | **otf-compress** | safe Rust | 168657 | 20 | 2057 |
+| lcet10.txt (426 KB) | level 9 | liblz4 | C | 165788 | 29 | 3394 |
+| lcet10.txt (426 KB) | level 12 | **otf-compress** | safe Rust | 168507 | 17 | 2060 |
+| lcet10.txt (426 KB) | level 12 | liblz4 | C | 164123 | 15 | 3406 |
+| plrabn12.txt (481 KB) | level 1 | **otf-compress** | safe Rust | 325589 | 251 | 2178 |
+| plrabn12.txt (481 KB) | level 1 | liblz4 | C | 325589 | 441 | 3525 |
+| plrabn12.txt (481 KB) | level 1 | lz4_flex | safe Rust | 325565 | 312 | 1997 |
+| plrabn12.txt (481 KB) | level 9 | **otf-compress** | safe Rust | 230882 | 15 | 1833 |
+| plrabn12.txt (481 KB) | level 9 | liblz4 | C | 227457 | 22 | 3069 |
+| plrabn12.txt (481 KB) | level 12 | **otf-compress** | safe Rust | 230703 | 13 | 1834 |
+| plrabn12.txt (481 KB) | level 12 | liblz4 | C | 224655 | 13 | 3071 |
+| mapsdatazrh (285 KB) | level 1 | **otf-compress** | safe Rust | 205715 | 406 | 3406 |
+| mapsdatazrh (285 KB) | level 1 | liblz4 | C | 205715 | 869 | 5514 |
+| mapsdatazrh (285 KB) | level 1 | lz4_flex | safe Rust | 206608 | 589 | 3330 |
+| mapsdatazrh (285 KB) | level 9 | **otf-compress** | safe Rust | 181972 | 36 | 3242 |
+| mapsdatazrh (285 KB) | level 9 | liblz4 | C | 181636 | 57 | 5454 |
+| mapsdatazrh (285 KB) | level 12 | **otf-compress** | safe Rust | 181946 | 34 | 3248 |
+| mapsdatazrh (285 KB) | level 12 | liblz4 | C | 181504 | 30 | 5428 |
+| card, PNG rows (3024 KB) | level 1 | **otf-compress** | safe Rust | 182904 | 2472 | 4424 |
+| card, PNG rows (3024 KB) | level 1 | liblz4 | C | 182904 | 2941 | 5861 |
+| card, PNG rows (3024 KB) | level 1 | lz4_flex | safe Rust | 182930 | 2381 | 2348 |
+| card, PNG rows (3024 KB) | level 9 | **otf-compress** | safe Rust | 138144 | 46 | 5993 |
+| card, PNG rows (3024 KB) | level 9 | liblz4 | C | 124200 | 33 | 7597 |
+| card, PNG rows (3024 KB) | level 12 | **otf-compress** | safe Rust | 128704 | 1 | 6905 |
+| card, PNG rows (3024 KB) | level 12 | liblz4 | C | 119724 | 7 | 8665 |
+| photo, PNG rows (1573 KB) | level 1 | **otf-compress** | safe Rust | 1023610 | 267 | 1707 |
+| photo, PNG rows (1573 KB) | level 1 | liblz4 | C | 1023610 | 429 | 2843 |
+| photo, PNG rows (1573 KB) | level 1 | lz4_flex | safe Rust | 1023939 | 322 | 1583 |
+| photo, PNG rows (1573 KB) | level 9 | **otf-compress** | safe Rust | 761580 | 8 | 1889 |
+| photo, PNG rows (1573 KB) | level 9 | liblz4 | C | 756729 | 9 | 3136 |
+| photo, PNG rows (1573 KB) | level 12 | **otf-compress** | safe Rust | 756141 | 3 | 1920 |
+| photo, PNG rows (1573 KB) | level 12 | liblz4 | C | 736074 | 5 | 3187 |
+| screenshot, PNG rows (12382 KB) | level 1 | **otf-compress** | safe Rust | 506088 | 3181 | 7783 |
+| screenshot, PNG rows (12382 KB) | level 1 | liblz4 | C | 506088 | 3701 | 8738 |
+| screenshot, PNG rows (12382 KB) | level 1 | lz4_flex | safe Rust | 506273 | 3034 | 2396 |
+| screenshot, PNG rows (12382 KB) | level 9 | **otf-compress** | safe Rust | 450758 | 78 | 8199 |
+| screenshot, PNG rows (12382 KB) | level 9 | liblz4 | C | 429320 | 65 | 8878 |
+| screenshot, PNG rows (12382 KB) | level 12 | **otf-compress** | safe Rust | 436399 | 1 | 9041 |
+| screenshot, PNG rows (12382 KB) | level 12 | liblz4 | C | 426008 | 10 | 9046 |
 
 ### LZW (TIFF dialect)
 
@@ -309,11 +540,17 @@ No common C library offers LZW on its own; decoders decode `weezl`'s stream.
 
 | Input | Setting | Implementation | Kind | Size | Encode MB/s | Decode MB/s |
 |---|---|---|---|---|---|---|
-| alice29.txt (152 KB) | — | weezl | safe Rust | 76972 | 66 | 182 |
-| alice29.txt (152 KB) | — | **otf-compress** | safe Rust | 76829 | 107 | 124 |
-| lcet10.txt (426 KB) | — | weezl | safe Rust | 218379 | 65 | 182 |
-| lcet10.txt (426 KB) | — | **otf-compress** | safe Rust | 218261 | 107 | 124 |
-| plrabn12.txt (481 KB) | — | weezl | safe Rust | 254350 | 64 | 180 |
-| plrabn12.txt (481 KB) | — | **otf-compress** | safe Rust | 254205 | 109 | 124 |
-| mapsdatazrh (285 KB) | — | weezl | safe Rust | 282459 | 57 | 126 |
-| mapsdatazrh (285 KB) | — | **otf-compress** | safe Rust | 282161 | 84 | 84 |
+| alice29.txt (152 KB) | — | weezl | safe Rust | 76972 | 66 | 181 |
+| alice29.txt (152 KB) | — | **otf-compress** | safe Rust | 76829 | 98 | 376 |
+| lcet10.txt (426 KB) | — | weezl | safe Rust | 218379 | 66 | 181 |
+| lcet10.txt (426 KB) | — | **otf-compress** | safe Rust | 218261 | 98 | 368 |
+| plrabn12.txt (481 KB) | — | weezl | safe Rust | 254350 | 64 | 181 |
+| plrabn12.txt (481 KB) | — | **otf-compress** | safe Rust | 254205 | 99 | 359 |
+| mapsdatazrh (285 KB) | — | weezl | safe Rust | 282459 | 56 | 125 |
+| mapsdatazrh (285 KB) | — | **otf-compress** | safe Rust | 282161 | 76 | 192 |
+| card, PNG rows (3024 KB) | — | weezl | safe Rust | 109672 | 190 | 712 |
+| card, PNG rows (3024 KB) | — | **otf-compress** | safe Rust | 109786 | 280 | 3221 |
+| photo, PNG rows (1573 KB) | — | weezl | safe Rust | 698828 | 66 | 198 |
+| photo, PNG rows (1573 KB) | — | **otf-compress** | safe Rust | 698652 | 115 | 426 |
+| screenshot, PNG rows (12382 KB) | — | weezl | safe Rust | 545027 | 193 | 1114 |
+| screenshot, PNG rows (12382 KB) | — | **otf-compress** | safe Rust | 544716 | 262 | 3307 |

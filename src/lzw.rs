@@ -34,6 +34,7 @@
 
 use alloc::{format, vec, vec::Vec};
 
+use crate::copies::{SLACK, WIDE, put_sixteen};
 use crate::{Error, Result};
 
 /// Which end of a byte codes are packed from.
@@ -79,58 +80,60 @@ const MAX_CODES: usize = 1 << MAX_WIDTH;
 /// one more entry and its decoder would widen past [`MAX_WIDTH`].
 const EARLY_CHANGE_LIMIT: usize = MAX_CODES - 2;
 
-/// Reads variable-width codes from a byte stream.
+/// Reads variable-width codes from a byte stream, packed from the most
+/// significant bit first if `MSB`.
+///
+/// Where a code begins depends on the widths of those before it and not on
+/// what they were, so reading one need not wait for the last to be decoded.
 #[derive(Debug)]
-struct CodeReader<'a> {
+struct CodeReader<'a, const MSB: bool> {
     data: &'a [u8],
-    position: usize,
-    bits: u32,
-    count: u32,
-    order: BitOrder,
+    /// The next bit to read, and how many there are.
+    bit: u64,
+    bits: u64,
 }
 
-impl<'a> CodeReader<'a> {
-    const fn new(data: &'a [u8], order: BitOrder) -> Self {
+impl<'a, const MSB: bool> CodeReader<'a, MSB> {
+    const fn new(data: &'a [u8]) -> Self {
         Self {
             data,
-            position: 0,
-            bits: 0,
-            count: 0,
-            order,
+            bit: 0,
+            bits: data.len() as u64 * 8,
         }
     }
 
     /// Read one code of `width` bits, or `None` at end of input.
-    fn next(&mut self, width: u32) -> Option<u16> {
-        while self.count < width {
-            let &byte = self.data.get(self.position)?;
-            self.position += 1;
-            match self.order {
-                BitOrder::LsbFirst => self.bits |= u32::from(byte) << self.count,
-                BitOrder::MsbFirst => self.bits = (self.bits << 8) | u32::from(byte),
-            }
-            self.count += 8;
+    #[inline(always)]
+    fn next(&mut self, width: u32) -> Option<usize> {
+        let bit = self.bit;
+        if bit + u64::from(width) > self.bits {
+            return None;
         }
-        let code = match self.order {
-            BitOrder::LsbFirst => {
-                let mask = (1_u32 << width) - 1;
-                let value = self.bits & mask;
-                self.bits >>= width;
-                self.count -= width;
-                value
-            }
-            BitOrder::MsbFirst => {
-                let shift = self.count - width;
-                let value = (self.bits >> shift) & ((1_u32 << width) - 1);
-                self.count -= width;
-                // Keep only the bits still unconsumed, so `bits` cannot grow
-                // past 32 on a long run of whole bytes.
-                self.bits &= (1_u32 << self.count).wrapping_sub(1);
-                value
-            }
+        self.bit = bit + u64::from(width);
+        let rest = self.data.get((bit / 8) as usize..)?;
+        let bytes = match rest.first_chunk::<4>() {
+            Some(&bytes) => bytes,
+            None => last_bytes(rest),
         };
-        Some(code as u16)
+        // Seven bits to skip and twelve to read at most.
+        let skip = (bit % 8) as u32;
+        let code = if MSB {
+            (u32::from_be_bytes(bytes) << skip) >> (32 - width)
+        } else {
+            (u32::from_le_bytes(bytes) >> skip) & ((1 << width) - 1)
+        };
+        Some(code as usize)
     }
+}
+
+/// Under four bytes, and zeros after them.
+#[cold]
+fn last_bytes(rest: &[u8]) -> [u8; 4] {
+    let mut bytes = [0; 4];
+    for (slot, &byte) in bytes.iter_mut().zip(rest) {
+        *slot = byte;
+    }
+    bytes
 }
 
 /// Writes variable-width codes to a byte stream.
@@ -265,131 +268,191 @@ impl LzwDecoder {
     /// Returns [`Error`] for an invalid code, a stream that ends mid-symbol
     /// without an end code, or output exceeding `limit`.
     pub fn decode(&self, data: &[u8], limit: usize) -> Result<Vec<u8>> {
-        let clear = 1_u16 << self.minimum_width;
-        let end = clear + 1;
+        match self.order {
+            BitOrder::LsbFirst => self.decode_codes::<false>(data, limit),
+            BitOrder::MsbFirst => self.decode_codes::<true>(data, limit),
+        }
+    }
+
+    fn decode_codes<const MSB: bool>(&self, data: &[u8], limit: usize) -> Result<Vec<u8>> {
         // Codes below this are literals. It is *not* 256: GIF derives the
         // minimum width from the palette size, so a 4-colour image has
         // literals 0..=3 and its table starts at code 6. Assuming 256 here
         // decodes small-palette images as gibberish while leaving 8-bit ones
         // perfect, which is exactly the bug that survives casual testing.
-        let literals = clear;
+        let clear = 1_usize << self.minimum_width;
+        let end = clear + 1;
+        let mut reader = CodeReader::<MSB>::new(data);
+        let mut out = Output::new(data.len(), limit);
 
-        let mut reader = CodeReader::new(data, self.order);
-        let mut out: Vec<u8> = Vec::new();
-
-        // The table stores each entry as (prefix code, final byte), so an
-        // entry costs four bytes instead of a growing Vec. Expanding walks the
-        // prefix chain backwards, which is why `scratch` is reversed after.
-        let mut prefix = vec![0_u16; MAX_CODES];
-        let mut suffix = vec![0_u8; MAX_CODES];
-        let mut scratch: Vec<u8> = Vec::with_capacity(MAX_CODES);
-
-        let mut width = self.minimum_width + 1;
-        let mut next = end + 1;
-        let mut previous: Option<u16> = None;
+        // An entry is the string one code gave and the first byte of what the
+        // next gave, which follows it in the output. So the table need only
+        // say where in the output each begins, and it ends one byte after the
+        // next begins. That is from where the output was at the last clear,
+        // and no farther than 2^23: each string is at most a byte longer than
+        // the longest before it. Literals, all 0 here, come out as one byte
+        // long.
+        let mut starts = [0_u32; MAX_CODES + 1];
 
         // Running out of input without an end code is common enough in real
         // files — many encoders omit it — that treating it as malformed would
-        // reject images every other decoder accepts. So the loop ends on
+        // reject images every other decoder accepts. So the loops end on
         // either an end code or exhausted input, and both are success.
-        while let Some(code) = reader.next(width) {
-            if code == clear {
-                width = self.minimum_width + 1;
-                next = end + 1;
-                previous = None;
-                continue;
-            }
-            if code == end {
-                break;
-            }
-
-            // Expand this code into `scratch`, handling the KwKwK case where
-            // the code being read is the one this step is about to define.
-            scratch.clear();
-            let first = if code < next {
-                expand(code, literals, &prefix, &suffix, &mut scratch)?
-            } else if code == next {
-                let Some(previous_code) = previous else {
+        'cleared: loop {
+            let mut width = self.minimum_width + 1;
+            let base = out.at;
+            // The entry that the last code began and the next will finish.
+            let mut open = end + 1;
+            match reader.next(width) {
+                None => break,
+                Some(code) if code == clear => continue,
+                Some(code) if code == end => break,
+                Some(code) if code < clear => {
+                    out.reserve(1)?;
+                    out.put([code as u8; WIDE]);
+                    out.at += 1;
+                }
+                Some(code) if code == open => {
                     return Err(Error::malformed(
                         "lzw",
                         "the first code after a clear cannot be a forward reference",
                     ));
+                }
+                Some(code) => return Err(undefined(code, open)),
+            }
+            let mut widen = usize::from(widen_at(width, self.early_change));
+            while let Some(code) = reader.next(width) {
+                if code.wrapping_sub(clear) < 2 {
+                    if code == clear {
+                        continue 'cleared;
+                    }
+                    break;
+                }
+                // Where this code's string will begin is where the open entry
+                // ends, but for a byte, and where the next begins.
+                if let Some(slot) = starts.get_mut(open + 1) {
+                    *slot = (out.at - base) as u32;
+                }
+                if code > open {
+                    return Err(undefined(code, open));
+                }
+                let (Some(&start), Some(&next)) = (starts.get(code), starts.get(code + 1)) else {
+                    return Err(undefined(code, open));
                 };
-                // KwKwK: the entry is `previous` followed by its own first
-                // byte, which is exactly what this branch reconstructs.
-                let first = expand(previous_code, literals, &prefix, &suffix, &mut scratch)?;
-                scratch.push(first);
-                first
-            } else {
-                return Err(Error::malformed(
-                    "lzw",
-                    format!("code {code} is beyond the {next} entries defined so far"),
-                ));
-            };
-
-            if out.len() + scratch.len() > limit {
-                return Err(Error::limit(
-                    "lzw",
-                    format!("stream expands beyond the {limit} byte limit"),
-                ));
-            }
-            out.extend_from_slice(&scratch);
-
-            // Define the new entry: the previous string plus this one's first
-            // byte. Nothing is defined for the first code after a clear.
-            let room = (next as usize) < MAX_CODES;
-            if let Some(previous_code) = previous.filter(|_| room) {
-                if let (Some(p), Some(s)) =
-                    (prefix.get_mut(next as usize), suffix.get_mut(next as usize))
-                {
-                    *p = previous_code;
-                    *s = first;
+                let length = (next - start) as usize + 1;
+                out.reserve(length)?;
+                out.copy(
+                    base + start as usize,
+                    length,
+                    (code < clear).then_some(code as u8),
+                );
+                if code == open {
+                    // KwKwK: the entry this very code finishes, so that its
+                    // last byte is its own first.
+                    out.repeat_first(length);
                 }
-                next += 1;
-                if next >= widen_at(width, self.early_change) && width < MAX_WIDTH {
-                    width += 1;
+                out.at += length;
+                if open < MAX_CODES {
+                    open += 1;
+                    if open >= widen && width < MAX_WIDTH {
+                        width += 1;
+                        widen = usize::from(widen_at(width, self.early_change));
+                    }
                 }
             }
-            previous = Some(code);
+            break;
         }
-
-        Ok(out)
+        Ok(out.finish())
     }
 }
 
-/// Expand `code` into `out`, returning the first byte of the expansion.
-///
-/// `literals` is the number of single-byte codes, which is `2^minimum_width`
-/// and not necessarily 256. Walking the prefix chain backwards and reversing
-/// is why the length is bounded by the table size rather than by the output.
-fn expand(
-    code: u16,
-    literals: u16,
-    prefix: &[u16],
-    suffix: &[u8],
-    out: &mut Vec<u8>,
-) -> Result<u8> {
-    let start = out.len();
-    let mut current = code;
-    // A corrupt table could in principle form a cycle; the table size is a
-    // hard bound on any legitimate chain, so exceeding it is malformed input.
-    for _ in 0..=MAX_CODES {
-        if current < literals {
-            out.push(current as u8);
-            let Some(slice) = out.get_mut(start..) else {
-                break;
-            };
-            slice.reverse();
-            return Ok(current as u8);
+/// The error for a `code` beyond the `open` entries there are.
+#[cold]
+fn undefined(code: usize, open: usize) -> Error {
+    Error::malformed(
+        "lzw",
+        format!("code {code} is beyond the {open} entries defined so far"),
+    )
+}
+
+/// The decoder's output, written into bytes already there.
+struct Output {
+    /// Ends with [`SLACK`] bytes that copies may write past the output.
+    bytes: Vec<u8>,
+    /// How much has been written.
+    at: usize,
+    limit: usize,
+}
+
+impl Output {
+    /// Room for four times the input, and more as it is needed: LZW can
+    /// expand so much that a few bytes could claim the whole limit.
+    fn new(input: usize, limit: usize) -> Self {
+        let room = input.saturating_mul(4).saturating_add(1 << 12).min(limit);
+        Self {
+            bytes: vec![0; room.saturating_add(SLACK)],
+            at: 0,
+            limit,
         }
-        let index = current as usize;
-        let (Some(&byte), Some(&parent)) = (suffix.get(index), prefix.get(index)) else {
-            return Err(Error::malformed("lzw", "code refers outside the table"));
-        };
-        out.push(byte);
-        current = parent;
     }
-    Err(Error::malformed("lzw", "code chain does not terminate"))
+
+    /// Make sure there is room for `length` more bytes and the slack.
+    #[inline(always)]
+    fn reserve(&mut self, length: usize) -> Result<()> {
+        if length + SLACK > self.bytes.len() - self.at {
+            self.grow(length)?;
+        }
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn grow(&mut self, length: usize) -> Result<()> {
+        let need = self.at.saturating_add(length);
+        if need > self.limit {
+            return Err(Error::limit(
+                "lzw",
+                format!("stream expands beyond the {} byte limit", self.limit),
+            ));
+        }
+        let room = need.max(self.at.saturating_mul(2)).min(self.limit);
+        self.bytes.resize(room.saturating_add(SLACK), 0);
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn put(&mut self, bytes: [u8; WIDE]) {
+        put_sixteen(&mut self.bytes, self.at, bytes);
+    }
+
+    /// Append `length` bytes copied from `from`, or `literal`.
+    #[inline(always)]
+    fn copy(&mut self, from: usize, length: usize, literal: Option<u8>) {
+        let head = self.bytes.get(from..).and_then(|b| b.first_chunk::<WIDE>());
+        let head = head.map_or(0, |&head| u128::from_le_bytes(head));
+        // A choice of values, not a branch, which would be hard to predict.
+        let head = literal.map_or(head, u128::from);
+        self.put(head.to_le_bytes());
+        if length > WIDE {
+            // They overlap by a byte at most, which `repeat_first` sees to.
+            if self.at + length <= self.bytes.len() {
+                self.bytes.copy_within(from..from + length, self.at);
+            }
+        }
+    }
+
+    /// Set the last of the next `length` bytes to the first.
+    #[inline(always)]
+    fn repeat_first(&mut self, length: usize) {
+        if let Some([first, .., last]) = self.bytes.get_mut(self.at..self.at + length) {
+            *last = *first;
+        }
+    }
+
+    fn finish(mut self) -> Vec<u8> {
+        self.bytes.truncate(self.at);
+        self.bytes
+    }
 }
 
 /// Compresses to an LZW stream.
@@ -634,6 +697,53 @@ mod tests {
             .decode(&compressed, data.len() * 4 + 1024)
             .unwrap_or_else(|e| panic!("{order:?} width {width}: {e}"));
         assert_eq!(back, data, "{order:?} width {width} did not round-trip");
+    }
+
+    /// Strings longer than one wide copy, KwKwK of every length, and output
+    /// that outgrows the room first made for it, with the limit just there
+    /// and just not.
+    #[test]
+    fn long_runs_decode_and_stop_at_the_limit() {
+        for decoder in [LzwDecoder::tiff(), LzwDecoder::gif(8).unwrap()] {
+            let encoder = LzwEncoder::new(decoder.order, 8).unwrap();
+            for size in (1..300).chain([4096, 100_000, 3_000_000]) {
+                for period in [1, 2, 17] {
+                    let data: Vec<u8> = (0..size).map(|i| (i % period) as u8 * 3).collect();
+                    let packed = encoder.encode(&data);
+                    assert!(decoder.decode(&packed, size).unwrap() == data, "{size}");
+                    let error = decoder.decode(&packed, size - 1).unwrap_err();
+                    assert_eq!(error.kind(), crate::ErrorKind::LimitExceeded, "{size}");
+                }
+            }
+        }
+    }
+
+    /// A full table that is never cleared stays as it is: codes are 12 bits
+    /// from there on and no more entries are made.
+    #[test]
+    fn a_full_table_goes_on_decoding_without_a_clear() {
+        let mut writer = CodeWriter::new(BitOrder::LsbFirst);
+        let mut plain = Vec::new();
+        let (mut width, mut next) = (9, 257_usize);
+        for i in 0..6000_usize {
+            // No two pairs alike, so no KwKwK either.
+            let byte = (i * 7 + i / 256) as u8;
+            writer.push(u16::from(byte), width);
+            plain.push(byte);
+            if next < MAX_CODES {
+                next += 1;
+                if next >= 1 << width && width < MAX_WIDTH {
+                    width += 1;
+                }
+            }
+        }
+        // The last entry made: what the code before it gave, and one more.
+        writer.push(MAX_CODES as u16 - 1, width);
+        // Entry 258 is the first, and begins with code 0.
+        let begun = MAX_CODES - 1 - 258;
+        plain.extend_from_within(begun..begun + 2);
+        let decoder = LzwDecoder::gif(8).unwrap();
+        assert!(decoder.decode(&writer.finish(), 1 << 20).unwrap() == plain);
     }
 
     #[test]
@@ -907,7 +1017,7 @@ mod tests {
         let encoded = LzwEncoder::tiff().encode(&data);
         // Walk the codes as a decoder would and record the table size at
         // every clear after the first.
-        let mut reader = CodeReader::new(&encoded, BitOrder::MsbFirst);
+        let mut reader = CodeReader::<true>::new(&encoded);
         let (mut width, mut next, mut first) = (9_u32, 258_u16, true);
         let mut clears_at = Vec::new();
         while let Some(code) = reader.next(width) {
@@ -991,7 +1101,7 @@ mod tests {
             .map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8)
             .collect();
         let encoded = LzwEncoder::tiff().with_early_change(false).encode(&data);
-        let mut reader = CodeReader::new(&encoded, BitOrder::MsbFirst);
+        let mut reader = CodeReader::<true>::new(&encoded);
         let (mut width, mut next, mut first) = (9_u32, 258_u16, true);
         let mut clears_at = Vec::new();
         while let Some(code) = reader.next(width) {

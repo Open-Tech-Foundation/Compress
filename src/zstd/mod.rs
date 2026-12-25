@@ -36,9 +36,11 @@ use alloc::{format, vec::Vec};
 pub use encode::{Encoder, Level, Options, compress, compress_with, compress_with_dictionary};
 
 use crate::checksum::Xxh64;
-use crate::{Error, Result};
+use crate::copies::{SLACK, grown};
+use crate::lifecycle::{self, Lifecycle, Stage, Stream};
+use crate::{Error, Progress, Result};
 use huffman::Table as HuffmanTable;
-use sequences::{Sequence, Tables};
+use sequences::{Failure, Field, Output, Tables};
 
 /// A Zstandard frame's magic number (§3.1.1).
 const MAGIC: u32 = 0xFD2F_B528;
@@ -143,9 +145,9 @@ impl Dictionary {
             entropy: Some(entropy),
             huffman: Some(huffman),
             tables: Tables {
-                literals: Some(literals),
-                offsets: Some(offsets),
-                matches: Some(matches),
+                literals: Some(sequences::Table::new(&literals, Field::Literals)),
+                offsets: Some(sequences::Table::new(&offsets, Field::Offsets)),
+                matches: Some(sequences::Table::new(&matches, Field::Matches)),
             },
             repeats,
         })
@@ -166,10 +168,7 @@ impl Dictionary {
 /// content-size mismatch, a frame that needs a dictionary, or output beyond
 /// `limit`.
 pub fn decompress(data: &[u8], limit: usize) -> Result<Vec<u8>> {
-    let mut decoder = Decoder::new(limit);
-    decoder.whole = true;
-    decoder.push(data)?;
-    decoder.finish()
+    Decoder::new(limit).decode_whole(data)
 }
 
 /// As [`decompress`], with a dictionary.
@@ -182,10 +181,7 @@ pub fn decompress_with_dictionary(
     dictionary: &Dictionary,
     limit: usize,
 ) -> Result<Vec<u8>> {
-    let mut decoder = Decoder::with_dictionary(dictionary.clone(), limit);
-    decoder.whole = true;
-    decoder.push(data)?;
-    decoder.finish()
+    Decoder::with_dictionary(dictionary.clone(), limit).decode_whole(data)
 }
 
 /// Per-frame state.
@@ -210,6 +206,36 @@ struct Frame {
     use_dictionary: bool,
 }
 
+/// Which fields follow a frame header's descriptor byte (§3.1.1.1.1).
+struct FrameLayout {
+    /// The content is a single segment: there is no window size field.
+    single: bool,
+    id_size: usize,
+    content_size_size: usize,
+}
+
+impl FrameLayout {
+    const fn new(descriptor: u8) -> Self {
+        let single = descriptor & 0x20 != 0;
+        Self {
+            single,
+            id_size: match descriptor & 3 {
+                3 => 4,
+                size => size as usize,
+            },
+            content_size_size: match descriptor >> 6 {
+                0 => single as usize,
+                flag => 1 << flag,
+            },
+        }
+    }
+
+    /// The whole header's length, the magic number included.
+    const fn length(&self) -> usize {
+        5 + !self.single as usize + self.id_size + self.content_size_size
+    }
+}
+
 /// An incremental Zstandard decompressor.
 ///
 /// It buffers one block of input at a time (at most 128 KiB) and keeps the
@@ -217,7 +243,8 @@ struct Frame {
 /// the output limit), so memory does not grow with the length of the output.
 #[derive(Debug)]
 pub struct Decoder {
-    life: crate::lifecycle::Lifecycle,
+    life: Lifecycle,
+    /// The unit being gathered: a header, a block or a checksum.
     input: Vec<u8>,
     frame: Option<Frame>,
     /// Bytes of a skippable frame still to skip.
@@ -229,11 +256,12 @@ pub struct Decoder {
     produced: usize,
     limit: usize,
     frames: usize,
-    /// One-shot mode: keep every frame's output in `history` and return it
-    /// from `finish`, rather than copying it out block by block.
-    whole: bool,
+    /// One-shot mode, if there is all the input at once: how much of it is
+    /// left. Every frame's output then stays in `history`, to be returned
+    /// as it is rather than copied out block by block.
+    whole: Option<usize>,
+    /// The block's literals, kept to reuse the allocation.
     literals: Vec<u8>,
-    sequences: Vec<Sequence>,
 }
 
 impl Decoder {
@@ -241,7 +269,7 @@ impl Decoder {
     #[must_use]
     pub fn new(limit: usize) -> Self {
         Self {
-            life: crate::lifecycle::Lifecycle::default(),
+            life: Lifecycle::default(),
             input: Vec::new(),
             frame: None,
             skipping: 0,
@@ -251,9 +279,8 @@ impl Decoder {
             produced: 0,
             limit,
             frames: 0,
-            whole: false,
+            whole: None,
             literals: Vec::new(),
-            sequences: Vec::new(),
         }
     }
 
@@ -276,11 +303,18 @@ impl Decoder {
     /// Returns [`crate::Error`] for malformed input, output beyond the
     /// limit, input after `finish`, or an earlier error.
     pub fn push(&mut self, data: &[u8]) -> Result<Vec<u8>> {
-        if let Some(answer) = self.life.before_push(data, "zstd") {
-            return answer;
-        }
-        let result = self.push_inner(data);
-        self.life.record(result, false)
+        lifecycle::push(self, data)
+    }
+
+    /// Decode from `input` into `output`, stopping when it is full: see
+    /// [`Progress`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::push`], once the output before the error has been handed
+    /// over.
+    pub fn decode_into(&mut self, input: &[u8], output: &mut [u8]) -> Result<Progress> {
+        lifecycle::decode_into(self, input, output)
     }
 
     /// Declare the input over and return the last of the output. Calling it
@@ -291,84 +325,110 @@ impl Decoder {
     /// Returns [`crate::Error`] if the input ended early or was invalid, or
     /// for an earlier error.
     pub fn finish(&mut self) -> Result<Vec<u8>> {
-        if let Some(answer) = self.life.before_finish() {
-            return answer;
-        }
-        let result = self.finish_inner();
-        self.life.record(result, true)
+        lifecycle::finish(self)
     }
 
-    /// Supply more compressed bytes and return whatever they decoded to.
-    ///
-    /// # Errors
-    ///
-    /// As [`decompress`], except that truncation is reported by
-    /// [`Decoder::finish`].
-    fn push_inner(&mut self, data: &[u8]) -> Result<Vec<u8>> {
-        self.input.extend_from_slice(data);
+    /// Decode all of `data` at once.
+    fn decode_whole(mut self, data: &[u8]) -> Result<Vec<u8>> {
         let mut at = 0;
-        let mut out = Vec::new();
-        while let Some(used) = self.step(at)? {
+        loop {
+            let rest = data.get(at..).unwrap_or(&[]);
+            self.whole = Some(rest.len());
+            let (used, stage) = self.unit(rest)?;
             at += used;
-            // Hand output over block by block, so the history can be trimmed
-            // to the window during a push that decodes a lot, rather than
-            // holding all of that push's output as well as returning it.
-            out.extend(self.take());
+            if stage == Stage::Hungry {
+                break;
+            }
         }
-        self.input.drain(..at);
-        out.extend(self.take());
-        Ok(out)
+        self.end()?;
+        Ok(self.history)
     }
 
-    /// Declare the input over.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Error`] if a frame is incomplete or there was no frame.
-    fn finish_inner(&mut self) -> Result<Vec<u8>> {
-        if self.frame.is_some() || self.skipping > 0 || !self.input.is_empty() {
-            return Err(Error::truncated("zstd", "the input ends inside a frame"));
+    /// How long the next unit is, as far as the part of it gathered so far
+    /// can tell.
+    fn needed(&self) -> Result<usize> {
+        let input = &self.input;
+        let Some(frame) = &self.frame else {
+            let Some(magic) = input.get(..4) else {
+                return Ok(4);
+            };
+            let magic = le(magic) as u32;
+            if magic & 0xFFFF_FFF0 == SKIPPABLE {
+                return Ok(8);
+            }
+            return Ok(match input.get(4) {
+                _ if magic != MAGIC => 4,
+                // Enough to refuse one with its reserved bit set.
+                None => 5,
+                Some(&descriptor) if descriptor & 0x08 != 0 => 5,
+                Some(&descriptor) => FrameLayout::new(descriptor).length(),
+            });
+        };
+        if frame.ended {
+            return Ok(4);
         }
-        if self.frames == 0 {
-            return Err(Error::truncated("zstd", "the input holds no frame"));
+        let Some(header) = input.get(..3) else {
+            return Ok(3);
+        };
+        let header = le(header) as u32;
+        let size = (header >> 3) as usize;
+        if size > frame.block_max {
+            return Err(block_too_large(size, frame.block_max));
         }
-        if self.whole {
-            self.emitted = self.history.len();
-            return Ok(core::mem::take(&mut self.history));
-        }
-        Ok(self.take())
+        Ok(match header >> 1 & 3 {
+            1 => 4,
+            3 => return Err(Error::malformed("zstd", "a block has the reserved type")),
+            _ => 3 + size,
+        })
     }
 
-    /// Hand out the output not yet handed out (streaming mode only).
-    fn take(&mut self) -> Vec<u8> {
-        if self.whole {
-            return Vec::new();
-        }
-        let out = self.history.get(self.emitted..).unwrap_or(&[]).to_vec();
-        self.emitted = self.history.len();
-        out
-    }
-
-    /// Make one unit of progress from `self.input[at..]`: returns the bytes
-    /// consumed, or `None` when more input is needed.
-    fn step(&mut self, at: usize) -> Result<Option<usize>> {
-        let input = self.input.get(at..).unwrap_or(&[]);
+    /// Gather the next unit from `input` and act on it. Returns how much of
+    /// `input` that took, and whether it was enough.
+    fn unit(&mut self, input: &[u8]) -> Result<(usize, Stage)> {
         if self.skipping > 0 {
             let used = self.skipping.min(input.len());
             self.skipping -= used;
-            return Ok((used > 0).then_some(used));
+            let stage = if used > 0 {
+                Stage::Working
+            } else {
+                Stage::Hungry
+            };
+            return Ok((used, stage));
         }
+        let mut used = 0;
+        loop {
+            // What is needed can grow as what says so is gathered.
+            let missing = self.needed()?.saturating_sub(self.input.len());
+            if missing == 0 {
+                break;
+            }
+            let rest = input.get(used..).unwrap_or(&[]);
+            let piece = rest.get(..missing).unwrap_or(rest);
+            self.input.extend_from_slice(piece);
+            used += piece.len();
+            if piece.len() < missing {
+                return Ok((used, Stage::Hungry));
+            }
+        }
+        // Out of the way while it is acted on, then back for its allocation.
+        let mut unit = core::mem::take(&mut self.input);
+        let result = self.step(&unit);
+        unit.clear();
+        self.input = unit;
+        result?;
+        Ok((used, Stage::Working))
+    }
+
+    /// Act on a whole unit.
+    fn step(&mut self, unit: &[u8]) -> Result<()> {
         let Some(frame) = &mut self.frame else {
-            return self.frame_header(at);
+            return self.frame_header(unit);
         };
         if frame.ended {
             // Only the checksum can remain.
-            let Some(bytes) = input.get(..4) else {
-                return Ok(None);
-            };
             if let Some(hasher) = &frame.checksum {
                 let actual = hasher.finish() as u32;
-                let declared = le(bytes) as u32;
+                let declared = le(unit) as u32;
                 if actual != declared {
                     return Err(Error::check(
                         "zstd",
@@ -378,64 +438,42 @@ impl Decoder {
                     ));
                 }
             }
-            self.end_frame()?;
-            return Ok(Some(4));
+            return self.end_frame();
         }
-        let Some(header) = input.get(..3) else {
-            return Ok(None);
-        };
+        let (header, body) = unit.split_at_checked(3).unwrap_or((&[], &[]));
         let header = le(header) as u32;
-        let last = header & 1 == 1;
-        let kind = header >> 1 & 3;
         let size = (header >> 3) as usize;
-        let body_size = if kind == 1 { 1 } else { size };
-        let Some(body) = input.get(3..3 + body_size) else {
-            if size > frame.block_max && kind != 1 {
-                return Err(block_too_large(size, frame.block_max));
-            }
-            return Ok(None);
-        };
         let before = self.history.len();
-        match kind {
-            0 | 1 => {
-                if size > frame.block_max {
-                    return Err(block_too_large(size, frame.block_max));
-                }
+        match header >> 1 & 3 {
+            0 => {
                 self.check_room(size)?;
-                if kind == 0 {
-                    self.history.extend_from_slice(body);
-                } else {
-                    let byte = body.first().copied().unwrap_or(0);
-                    self.history.resize(before + size, byte);
+                self.make_room(size);
+                self.history.extend_from_slice(body);
+            }
+            1 => {
+                self.check_room(size)?;
+                self.make_room(size);
+                let byte = body.first().copied().unwrap_or(0);
+                self.history.resize(before + size, byte);
+            }
+            _ => {
+                if let Err(error) = self.compressed_block(body) {
+                    // What it had written of the block is not output.
+                    self.history.truncate(before);
+                    return Err(error);
                 }
             }
-            2 => {
-                if size > frame.block_max {
-                    return Err(block_too_large(size, frame.block_max));
-                }
-                let body = body.to_vec();
-                self.compressed_block(&body)?;
-            }
-            _ => return Err(Error::malformed("zstd", "a block has the reserved type")),
         }
-        self.after_block(before, last)?;
-        Ok(Some(3 + body_size))
+        self.after_block(before, header & 1 == 1)
     }
 
-    /// Parse a frame header, or skip a skippable frame's header.
-    fn frame_header(&mut self, at: usize) -> Result<Option<usize>> {
-        let input = self.input.get(at..).unwrap_or(&[]);
-        let Some(magic) = input.get(..4) else {
-            return Ok(None);
-        };
-        let magic = le(magic) as u32;
+    /// Act on a frame's header, or a skippable frame's.
+    fn frame_header(&mut self, header: &[u8]) -> Result<()> {
+        let magic = le(header.get(..4).unwrap_or(&[])) as u32;
         if magic & 0xFFFF_FFF0 == SKIPPABLE {
-            let Some(size) = input.get(4..8) else {
-                return Ok(None);
-            };
-            self.skipping = le(size) as usize;
+            self.skipping = le(header.get(4..8).unwrap_or(&[])) as usize;
             self.frames += 1;
-            return Ok(Some(8));
+            return Ok(());
         }
         if magic != MAGIC {
             let what = if self.frames == 0 {
@@ -448,11 +486,7 @@ impl Decoder {
                 format!("{what} is not a Zstandard frame"),
             ));
         }
-        let Some(&descriptor) = input.get(4) else {
-            return Ok(None);
-        };
-        let size_flag = descriptor >> 6;
-        let single = descriptor & 0x20 != 0;
+        let descriptor = header.get(4).copied().unwrap_or(0);
         if descriptor & 0x08 != 0 {
             return Err(Error::malformed(
                 "zstd",
@@ -460,23 +494,11 @@ impl Decoder {
             ));
         }
         let has_checksum = descriptor & 0x04 != 0;
-        let id_size = match descriptor & 3 {
-            0 => 0,
-            1 => 1,
-            2 => 2,
-            _ => 4,
-        };
-        let content_size_size = match size_flag {
-            0 => usize::from(single),
-            1 => 2,
-            2 => 4,
-            _ => 8,
-        };
-        let window_size = usize::from(!single);
-        let length = 5 + window_size + id_size + content_size_size;
-        let Some(header) = input.get(..length) else {
-            return Ok(None);
-        };
+        let FrameLayout {
+            single,
+            id_size,
+            content_size_size,
+        } = FrameLayout::new(descriptor);
         let mut pos = 5;
         let mut window = 0_u64;
         if !single {
@@ -527,11 +549,18 @@ impl Decoder {
             (Some(d), true) => (d.huffman.clone(), d.tables.clone(), d.repeats),
             _ => (None, Tables::default(), INITIAL_REPEATS),
         };
-        if !self.whole {
+        if self.whole.is_none() {
             // Earlier frames are out of reach; drop what has been handed out,
             // and keep what has not until `take` collects it.
             self.history.drain(..self.emitted);
             self.emitted = 0;
+        } else if let (Some(size), Some(left)) = (content_size, self.whole) {
+            // All at once rather than by doubling, but no more than so much
+            // input is likely to need: the header may not be telling the
+            // truth. The limit was checked above.
+            let likely = left.saturating_mul(64);
+            let size = usize::try_from(size).unwrap_or(usize::MAX).min(likely);
+            self.history.reserve(size.saturating_add(MAX_BLOCK + SLACK));
         }
         self.frame = Some(Frame {
             window,
@@ -547,7 +576,22 @@ impl Decoder {
             repeats,
             use_dictionary,
         });
-        Ok(Some(length))
+        Ok(())
+    }
+
+    /// Have room for `more` bytes in the history. Streaming, it can come to
+    /// the window, two blocks before it is trimmed and the next one.
+    fn make_room(&mut self, more: usize) {
+        let least = self.history.len() + more;
+        let (Some(frame), None) = (&self.frame, self.whole) else {
+            return;
+        };
+        if self.history.capacity() < least {
+            let window = frame.window.min(self.limit as u64) as usize;
+            let most = frame.start + window + 3 * MAX_BLOCK + 2 * SLACK;
+            let target = grown(self.history.len(), least, most);
+            self.history.reserve_exact(target - self.history.len());
+        }
     }
 
     /// Account for a decoded block: limits, checksum, history trimming.
@@ -570,7 +614,7 @@ impl Decoder {
         if self.produced > self.limit {
             return Err(over_limit(self.limit));
         }
-        if !self.whole {
+        if self.whole.is_none() {
             // Keep the window, which back-references can still reach, and
             // let older output go once it has been handed out.
             let keep = frame.window.min(self.limit as u64) as usize;
@@ -619,6 +663,8 @@ impl Decoder {
 
     /// Decode a compressed block (§3.1.1.3) onto the history.
     fn compressed_block(&mut self, block: &[u8]) -> Result<()> {
+        let most = self.frame.as_ref().map_or(0, |f| f.block_max);
+        self.make_room(most.min(self.limit - self.produced) + SLACK);
         let Some(frame) = &mut self.frame else {
             return Ok(());
         };
@@ -626,103 +672,84 @@ impl Decoder {
         literals.clear();
         let used = literals_section(block, frame, &mut literals)?;
         let rest = block.get(used..).unwrap_or(&[]);
-        let mut sequences = core::mem::take(&mut self.sequences);
-        sequences::decode(rest, &mut frame.tables, &mut sequences)?;
+        literals.resize(literals.len() + SLACK, 0);
+        let (count, stream) = sequences::header(rest, &mut frame.tables)?;
         let dictionary: &[u8] = match (&self.dictionary, frame.use_dictionary) {
-            (Some(d), true) => &d.content,
+            // Out of reach once any of the frame has been dropped.
+            (Some(d), true) if frame.dropped == 0 => &d.content,
             _ => &[],
         };
-        let block_start = self.history.len();
+        let at = self.history.len();
         let room = (self.limit - self.produced).min(frame.block_max);
-        let mut next_literal = 0;
-        for sequence in &sequences {
-            let count = sequence.literals as usize;
-            let Some(run) = literals.get(next_literal..next_literal + count) else {
+        self.history.resize(at + room + SLACK, 0);
+        let output = Output {
+            out: &mut self.history,
+            at,
+            room,
+            start: frame.start,
+            dictionary,
+        };
+        let end = sequences::execute(
+            count,
+            stream,
+            &frame.tables,
+            &mut frame.repeats,
+            &literals,
+            output,
+        );
+        let end = match end {
+            Ok(end) => end,
+            Err(Failure::Other(error)) => return Err(error),
+            Err(Failure::Room) if room < frame.block_max => return Err(over_limit(self.limit)),
+            Err(Failure::Room) => {
                 return Err(Error::malformed(
                     "zstd",
-                    "sequences use more literals than the block has",
+                    "a block decodes to more than its maximum size",
                 ));
-            };
-            self.history.extend_from_slice(run);
-            next_literal += count;
-            let offset =
-                sequences::resolve_offset(sequence.offset, sequence.literals, &mut frame.repeats)?
-                    as usize;
-            let length = sequence.length as usize;
-            if self.history.len() - block_start + length > room {
-                return Err(if room < frame.block_max {
-                    over_limit(self.limit)
-                } else {
-                    Error::malformed("zstd", "a block decodes to more than its maximum size")
-                });
             }
-            copy_match(
-                &mut self.history,
-                frame.start,
-                frame.dropped == 0,
-                dictionary,
-                offset,
-                length,
-            )?;
-        }
-        self.history
-            .extend_from_slice(literals.get(next_literal..).unwrap_or(&[]));
+        };
+        self.history.truncate(end);
         self.literals = literals;
-        self.sequences = sequences;
         Ok(())
     }
 }
 
-/// Copy a match of `length` bytes from `offset` back. The history before
-/// `start` belongs to earlier frames and is out of reach; `dictionary`
-/// lies directly before the frame while `reachable`.
-fn copy_match(
-    history: &mut Vec<u8>,
-    start: usize,
-    reachable: bool,
-    dictionary: &[u8],
-    offset: usize,
-    mut length: usize,
-) -> Result<()> {
-    let held = history.len() - start;
-    if offset > held {
-        let back = offset - held;
-        if !reachable || back > dictionary.len() {
-            return Err(Error::malformed(
-                "zstd",
-                format!("a match reaches {offset} bytes back, before the data"),
-            ));
-        }
-        let from = dictionary.len() - back;
-        let take = length.min(back);
-        history.extend_from_slice(dictionary.get(from..from + take).unwrap_or(&[]));
-        length -= take;
-        if length == 0 {
-            return Ok(());
-        }
-        // The rest continues into this frame's output, from its start.
-        let source = start;
-        return copy_overlapping(history, source, length);
-    }
-    let source = history.len() - offset;
-    copy_overlapping(history, source, length)
-}
+impl Stream for Decoder {
+    const FORMAT: &'static str = "zstd";
 
-/// Append `length` bytes copied from `source`, which may overlap what is
-/// being appended (a run repeats its last `history.len() - source` bytes).
-fn copy_overlapping(history: &mut Vec<u8>, source: usize, mut length: usize) -> Result<()> {
-    if history.len() == source {
-        return Err(Error::malformed("zstd", "a match has offset zero"));
+    fn life(&mut self) -> &mut Lifecycle {
+        &mut self.life
     }
-    history.reserve(length);
-    let mut from = source;
-    while length > 0 {
-        let take = length.min(history.len() - from);
-        history.extend_from_within(from..from + take);
-        from += take;
-        length -= take;
+
+    fn held(&self) -> &[u8] {
+        self.history.get(self.emitted..).unwrap_or(&[])
     }
-    Ok(())
+
+    fn release(&mut self, count: usize) {
+        self.emitted += count;
+    }
+
+    fn advance(&mut self, input: &[u8], _want: usize) -> Result<(usize, Stage)> {
+        let mut used = 0;
+        loop {
+            let (unit, stage) = self.unit(input.get(used..).unwrap_or(&[]))?;
+            used += unit;
+            // A block at a time: they are at most 128 KiB.
+            if stage != Stage::Working || !self.held().is_empty() {
+                return Ok((used, stage));
+            }
+        }
+    }
+
+    fn end(&mut self) -> Result<()> {
+        if self.frame.is_some() || self.skipping > 0 || !self.input.is_empty() {
+            return Err(Error::truncated("zstd", "the input ends inside a frame"));
+        }
+        if self.frames == 0 {
+            return Err(Error::truncated("zstd", "the input holds no frame"));
+        }
+        Ok(())
+    }
 }
 
 /// Decode a block's literals section (§3.1.1.3.1); returns its size.

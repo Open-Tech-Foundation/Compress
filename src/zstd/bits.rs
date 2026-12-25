@@ -12,9 +12,15 @@ use crate::{Error, Result};
 fn load(data: &[u8], at: usize) -> u64 {
     // Every read of every entropy-coded stream comes through here, so the
     // common case — eight bytes present — is one bounds check and one load.
-    if let Some(Ok(bytes)) = data.get(at..at + 8).map(<[u8; 8]>::try_from) {
-        return u64::from_le_bytes(bytes);
+    match data.get(at..).and_then(|d| d.first_chunk::<8>()) {
+        Some(bytes) => u64::from_le_bytes(*bytes),
+        None => load_end(data, at),
     }
+}
+
+#[cold]
+#[inline(never)]
+fn load_end(data: &[u8], at: usize) -> u64 {
     let mut bytes = [0_u8; 8];
     let available = data.get(at..).unwrap_or(&[]);
     let n = available.len().min(8);
@@ -29,7 +35,7 @@ fn load(data: &[u8], at: usize) -> u64 {
 /// Reads past the start yield zero bits and set [`BackwardReader::overflowed`],
 /// which is how the format marks some ends (§4.2.1.2) and a corruption in
 /// others; callers decide which.
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 pub(crate) struct BackwardReader<'a> {
     data: &'a [u8],
     /// Bits not yet read, counted from the start; negative once overflowed.
@@ -37,6 +43,12 @@ pub(crate) struct BackwardReader<'a> {
 }
 
 impl<'a> BackwardReader<'a> {
+    /// A stream of nothing.
+    pub(crate) const EMPTY: Self = Self {
+        data: &[],
+        remaining: 0,
+    };
+
     pub(crate) fn new(data: &'a [u8]) -> Result<Self> {
         let Some(&last) = data.last() else {
             return Err(Error::malformed("zstd", "an entropy-coded stream is empty"));
@@ -73,6 +85,42 @@ impl<'a> BackwardReader<'a> {
         }
     }
 
+    /// The next bits from the top of a word down: at least 57 of them, with
+    /// zeros for any past the start.
+    #[inline(always)]
+    pub(crate) fn window(&self) -> u64 {
+        if self.remaining >= 64 {
+            let bits = self.remaining as usize;
+            let end = bits.div_ceil(8);
+            return load(self.data, end - 8) << (end * 8 - bits);
+        }
+        self.last_window()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn last_window(&self) -> u64 {
+        if self.remaining <= 0 {
+            return 0;
+        }
+        load(self.data, 0) << (64 - self.remaining)
+    }
+
+    /// The bits not yet read, for a loop that reads many at a time.
+    pub(crate) fn tail(&self) -> Tail<'a> {
+        let bits = self.remaining.max(0) as usize;
+        let bytes = self.data.get(..bits.div_ceil(8)).unwrap_or(&[]);
+        Tail {
+            bytes,
+            used: (bytes.len() * 8 - bits) as u32,
+        }
+    }
+
+    /// Go on from where `tail`, taken from this reader, has come to.
+    pub(crate) fn resume(&mut self, tail: &Tail<'_>) {
+        self.remaining = tail.bytes.len() as i64 * 8 - i64::from(tail.used);
+    }
+
     /// Consume `n` bits.
     #[inline]
     pub(crate) const fn skip(&mut self, n: u32) {
@@ -97,6 +145,59 @@ impl<'a> BackwardReader<'a> {
         self.remaining == 0
     }
 }
+
+/// The unread part of a [`BackwardReader`]'s stream, held so that taking bits
+/// off its end costs little.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Tail<'a> {
+    pub(crate) bytes: &'a [u8],
+    /// How many bits of the last byte have been read: under eight.
+    used: u32,
+}
+
+impl Tail<'_> {
+    /// The next bits, 57 at least, from the top of a word down. There must
+    /// be eight bytes left.
+    #[inline(always)]
+    pub(crate) fn window(&self) -> u64 {
+        let word = self.bytes.last_chunk::<8>().map(|b| u64::from_le_bytes(*b));
+        word.unwrap_or(0) << (self.used & 7)
+    }
+
+    /// Consume `n` bits, which there must be.
+    #[inline(always)]
+    pub(crate) fn skip(&mut self, n: u32) {
+        let used = self.used + n;
+        let left = self.bytes.len().saturating_sub((used / 8) as usize);
+        self.bytes = self.bytes.get(..left).unwrap_or(&[]);
+        self.used = used % 8;
+    }
+}
+
+/// The `n` bits (at most 31) of `window` below its top `64 - left`, which
+/// have been taken already; `left` is brought down past them.
+#[inline(always)]
+pub(crate) fn take(window: u64, left: &mut u32, n: u32) -> u32 {
+    *left -= n;
+    // `left` is 64 only if `n` is 0, and then the mask is 0 whatever is
+    // shifted down.
+    let mask = MASKS.get(n as usize & 31).copied().unwrap_or(0);
+    (window >> (*left & 63)) as u32 & mask
+}
+
+/// `n` ones, by `n`: loading one costs less than making it.
+static MASKS: [u32; 32] = {
+    let mut masks = [0; 32];
+    let mut n = 1;
+    while n < 32 {
+        #[allow(clippy::indexing_slicing, reason = "evaluated by the compiler")]
+        {
+            masks[n] = (1 << n) - 1;
+        }
+        n += 1;
+    }
+    masks
+};
 
 /// Reads a forward, least-significant-bit-first bitstream.
 #[derive(Debug)]
@@ -217,6 +318,12 @@ mod tests {
             let mut remaining = total;
             while remaining > -20 {
                 let n = (next() % 57) as u32;
+                let top = (0..57).fold(0_u64, |v, k| v << 1 | bit(remaining - 1 - k));
+                assert_eq!(reader.window() >> 7, top, "len {len} at {remaining}");
+                let few = n.min(31);
+                let mut left = 64;
+                let taken = take(reader.window(), &mut left, few);
+                assert_eq!((u64::from(taken), left), (reader.peek(few), 64 - few));
                 let expected =
                     (0..i64::from(n)).fold(0_u64, |v, k| v << 1 | bit(remaining - 1 - k));
                 assert_eq!(

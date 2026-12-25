@@ -7,8 +7,97 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-25
+
+### Added
+
+- `decode_into(input, output)` on every streaming decoder (deflate, zlib,
+  gzip, Brotli, Zstandard, LZ4 frames and Snappy frames): decode into a buffer
+  the caller gives, and stop when it is full. It returns a `Progress`: how much
+  input was used, how much output produced, and a `Status`, whether the decoder
+  needs input, needs room for more output, or has finished. What is left stays
+  for the next call. `push` still returns everything its input expands to,
+  which for a decompression bomb handed over whole was the entire bomb. The
+  output, and any error after it, are the same however input and output are
+  cut. No decoder holds more meanwhile than its window and about one block:
+  `conformance/tests/memory.rs` measures it on a 64 MiB bomb in each format.
+- `exact()` on the streaming deflate, zlib and gzip decoders holds the input
+  to exactly one stream: a byte after it is a `Malformed` error. By default
+  deflate and zlib ignore what follows the stream, as PDF's Flate streams
+  need, and gzip reads it as a further member, as `gzip -d` does; neither
+  suits a transport whose input *is* one stream, such as HTTP's
+  `Content-Encoding` or the web's `DecompressionStream`, where bytes one
+  reader ignores are bytes another may read. The default is unchanged.
+  Brotli already refuses trailing input. Tested in `tests/exact_streams.rs`
+  and fuzzed by the new `exact_streams` target.
+
+### Changed
+
+- **Brotli decoding is our own code**, written from RFC 7932, and the `brotli`
+  feature no longer has any dependency. `brotli-decompressor` and
+  `alloc-no-stdlib` leave the crate unless `brotli-encode` is on, whose encoder,
+  Dropbox's, needs them. The API is unchanged. The dictionary, transformations
+  and context tables are generated from the RFC's text
+  (`scripts/gen-brotli-tables.py`) and tested against it. The decoder gives the
+  same answer as Dropbox's, now a test reference only, on Google's vectors, on
+  the corpus and on 60,000 damaged streams. It decodes at 0.88–1.23 times the
+  speed of Dropbox's, median 0.95: faster on flat images, up to 12% slower on
+  text ([docs/BENCHMARKS.md](docs/BENCHMARKS.md)).
+- Brotli errors now say what is wrong with a stream, and one that ends early is
+  `Truncated` only if nothing before that was invalid. A meta-block that would
+  pass the output limit is refused at its header. The window held is now
+  capped by the output limit.
+- zlib's Adler-32 is checked when its last byte arrives, not in `finish`, so a
+  mismatch may now be `push`'s error. A gzip or zlib decoder holds only a
+  few bytes of input between calls, no longer up to 64 KiB.
+- Deflate, zlib and gzip compress 1.4–4 times as fast at every level, and
+  smaller at every level on every benchmark input. Levels 1 and 2 look at two
+  candidates per position and skip most of the inside of flat image rows;
+  levels 3 to 9 follow chains of four-byte matches, waiting for a better one
+  as before. A block now ends where the statistics of the data change, from
+  4K to 36K symbols, rather than every 16K. **The bytes differ from 0.3's**;
+  what they decode to does not.
+- Huffman code lengths come from Huffman's algorithm, and package-merge runs
+  only when that passes the length limit. The codes cost the same.
+- Deflate, zlib and gzip decode 2.4–3.2 times as fast, faster than
+  `miniz_oxide` on every benchmark input. Away from the ends of the input
+  and output, several symbols are decoded per 64-bit refill, through tables
+  that give up to two literals, or a length or distance with its extra
+  bits, per lookup, and matches are copied sixteen bytes at a time. One-shot
+  decoding writes straight into the buffer it returns. What decodes, and
+  the kind of error for what does not, are unchanged.
+- Zstandard decodes about twice as fast. Four Huffman streams are decoded side
+  by side, five symbols per stream for each refill; sequence tables hold each
+  code's base and extra bits; and sequences are decoded in batches and carried
+  out straight into the output with fixed-size copies. A damaged frame that
+  also passes the output limit may now report `LimitExceeded` where it
+  reported `Malformed`, since output is written before the block's last
+  sequence is read.
+- LZ4 and Snappy decode about twice as fast on text, LZ4 faster than
+  `lz4_flex` on every benchmark input: one bounds check per short sequence,
+  and copies of fixed sizes into a buffer already there. LZ4 data that is
+  nearly all long matches, such as the screenshot, decodes up to 5% slower
+  than before. What they compress to is unchanged.
+- LZW decodes 2–7 times as fast, faster than `weezl` on every benchmark
+  input. The table now says where in the output each entry's string is, not
+  how to spell it out backwards, so a code decodes to a single copy.
+- Adler-32 is computed in lanes the compiler can vectorize, over four times
+  as fast.
+- Every fuzz target reports what share of its inputs reached the codec, and
+  `tsr fuzz` fails one under 20%. Besides raw input, the decoder targets now
+  decode streams made from it by our encoders and then damaged, and the
+  round-trip targets also expand it to as much as 200 KB. Targets run in
+  parallel, and what they find no longer lands in the checked-in corpus.
+- The benchmarks also compress images as a PNG encoder hands them to
+  deflate, filtered RGBA rows: a 1200×630 card, a photograph and a
+  screenshot, pinned by hash in `conformance/vectors/images.sha256`. `bench`
+  takes the sections to run as arguments, and a new one, `levels`, sets
+  every zlib level beside `miniz_oxide`.
+
 ### Fixed
 
+- Zstandard: a Huffman tree with no code of its greatest length, which no
+  encoder writes and libzstd refuses, is now `Malformed`. It was decoded.
 - The libsnappy test compared bytes against whatever libsnappy was
   installed, and failed on CI's Ubuntu 26.04: its libsnappy 1.2.2 is built
   for SSE4.2 and hashes with the CRC32 instruction, so it finds different,

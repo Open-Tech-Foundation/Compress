@@ -4,6 +4,8 @@
 //!
 //! - any chunking, empty chunks included, agrees with one-shot decoding:
 //!   the same output, or an error of the same kind;
+//! - so does any cutting of the output, through `decode_into`, with the same
+//!   output before an error too;
 //! - output never passes the limit;
 //! - after an error, every call returns that same error;
 //! - after `finish`, input is an error and `finish` returns nothing.
@@ -15,7 +17,8 @@
 use libfuzzer_sys::fuzz_target;
 use otf_compress::lz4::frame as lz4_frame;
 use otf_compress::snappy::frame;
-use otf_compress::{Error, ErrorKind, brotli, deflate, gzip, zlib, zstd};
+use otf_compress::{Error, ErrorKind, Level, Progress, brotli, deflate, gzip, zlib, zstd};
+use otf_compress_fuzz::{Rng, decode_cut, made, record};
 
 const LIMIT: usize = 1 << 20;
 
@@ -54,6 +57,18 @@ impl Decoder {
         }
     }
 
+    fn decode_into(&mut self, input: &[u8], output: &mut [u8]) -> Result<Progress, Error> {
+        match self {
+            Self::Deflate(d) => d.decode_into(input, output),
+            Self::Zlib(d) => d.decode_into(input, output),
+            Self::Gzip(d) => d.decode_into(input, output),
+            Self::Brotli(d) => d.decode_into(input, output),
+            Self::Zstd(d) => d.decode_into(input, output),
+            Self::Snappy(d) => d.decode_into(input, output),
+            Self::Lz4(d) => d.decode_into(input, output),
+        }
+    }
+
     fn finish(&mut self) -> Result<Vec<u8>, Error> {
         match self {
             Self::Deflate(d) => d.finish(),
@@ -79,14 +94,50 @@ fn one_shot(which: u8, data: &[u8], limit: usize) -> Result<Vec<u8>, Error> {
     }
 }
 
+/// Compress `plain` in the format `which` picks.
+fn encode(which: u8, choice: u8, plain: &[u8]) -> Vec<u8> {
+    let level = Level::new(choice % 10).unwrap();
+    match which % 7 {
+        0 => deflate::compress(plain, level).unwrap(),
+        1 => zlib::compress(plain, level).unwrap(),
+        2 => gzip::compress(plain, level).unwrap(),
+        3 => {
+            let options = brotli::Options {
+                quality: brotli::Quality::new(choice % 6).unwrap(),
+                window_bits: 10 + choice / 6 % 9,
+            };
+            brotli::compress_with(plain, &options).unwrap()
+        }
+        4 => zstd::compress(plain, zstd::Level::new(1 + choice % 9).unwrap()).unwrap(),
+        5 => frame::compress(plain).unwrap(),
+        _ => {
+            let options = lz4_frame::Options {
+                independent_blocks: choice & 1 != 0,
+                content_checksum: choice & 2 != 0,
+                ..lz4_frame::Options::default()
+            };
+            lz4_frame::compress_with(plain, &options).unwrap()
+        }
+    }
+}
+
 fuzz_target!(|input: &[u8]| {
     let Some((&which, rest)) = input.split_first() else {
-        return;
+        return record(false);
     };
     let Some((seed, data)) = rest.split_first_chunk::<8>() else {
-        return;
+        return record(false);
     };
-    let mut state = u64::from_le_bytes(*seed) | 1;
+    let mut reached = check(which, *seed, data);
+    if let Some(stream) = made(data, |choice, plain| encode(which, choice, plain)) {
+        reached |= check(which, *seed, &stream);
+    }
+    record(reached);
+});
+
+/// Returns whether anything was decoded.
+fn check(which: u8, seed: [u8; 8], data: &[u8]) -> bool {
+    let mut state = u64::from_le_bytes(seed) | 1;
     let mut next = || {
         state ^= state << 13;
         state ^= state >> 7;
@@ -139,6 +190,26 @@ fuzz_target!(|input: &[u8]| {
         ),
     }
 
+    // Through `decode_into`, whatever the cuts: the same answer, and the same
+    // output even before an error.
+    let limited = |seed| {
+        let mut decoder = Decoder::new(which, LIMIT);
+        let mut rng = Rng::new(seed);
+        let (out, result) = decode_cut(data, &mut rng, LIMIT, |i, o| decoder.decode_into(i, o));
+        let result = result.and_then(|()| {
+            assert!(decoder.finish()?.is_empty(), "output was left");
+            Ok(())
+        });
+        (out, result)
+    };
+    let (first, second) = (limited(next()), limited(next()));
+    assert_eq!(first.1, second.1, "the cuts change the error");
+    assert!(first.0 == second.0, "the cuts change the output");
+    match &result {
+        Ok(()) => assert!(first.1.is_ok() && first.0 == out),
+        Err(_) => assert!(first.1.is_err() && first.0.starts_with(&out)),
+    }
+
     // Whatever happened, later calls keep the contract.
     match result {
         Err(error) => {
@@ -154,4 +225,5 @@ fuzz_target!(|input: &[u8]| {
             assert!(decoder.finish().unwrap().is_empty());
         }
     }
-});
+    !out.is_empty()
+}

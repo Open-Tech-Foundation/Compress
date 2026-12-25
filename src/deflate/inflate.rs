@@ -27,6 +27,15 @@
 //! straight-line form, and is identical whether the input arrives in one piece
 //! or in a thousand.
 //!
+//! # Two paths
+//!
+//! Away from the ends of the input and the output, [`decode_fast`] decodes
+//! several symbols per refill of a 64-bit bit buffer, through tables that
+//! give one or two literals, or a length or distance with its extra bits,
+//! per lookup, and copies matches sixteen bytes at a time. It stops while
+//! enough input remains for any symbol and enough room for any match, and
+//! [`decode_symbol`] takes over there, symbol by symbol, with every check.
+//!
 //! # Bounded output
 //!
 //! Every entry point takes a byte limit. A short input can expand enormously —
@@ -34,223 +43,17 @@
 //! to accept, which for PNG is exactly the filtered raster size derived from
 //! the header (SPEC §Safety).
 
-use alloc::{boxed::Box, format, vec, vec::Vec};
+use alloc::{boxed::Box, format, vec::Vec};
 
-use crate::{Error, Result};
-
+use crate::bits::{BitReader, Halt, Pieces, Step};
 use crate::checksum::Adler32;
+use crate::copies::{SLACK, copy_wide};
+use crate::lifecycle::{self, CHUNK, Lifecycle, Stage, Stream};
+use crate::{Error, Progress, Result};
 
 /// The largest back-reference distance DEFLATE permits, and therefore the
 /// amount of already-emitted output that must stay reachable.
 const WINDOW: usize = 32 * 1024;
-
-/// The streaming decoders drain the inflater's output every this many bytes.
-pub(crate) const DRAIN: usize = 64 * 1024;
-
-/// How much consumed input [`BitReader::compact`] lets accumulate before
-/// dropping it.
-const COMPACT_AT: usize = 64 * 1024;
-
-/// Why a decode step stopped early.
-///
-/// `NeedInput` is not an error: it means the step was rewound and should be
-/// retried once more bytes arrive. Keeping it distinct from a real failure is
-/// what makes "the stream is truncated" and "the stream is not finished yet"
-/// different answers rather than the same one.
-#[derive(Debug)]
-enum Halt {
-    /// The input ran out mid-item; the reader has been rewound.
-    NeedInput,
-    /// The stream is invalid and no amount of further input will help.
-    Fatal(Error),
-}
-
-impl From<Error> for Halt {
-    fn from(error: Error) -> Self {
-        Self::Fatal(error)
-    }
-}
-
-/// The result of a step that may pause for more input.
-type Step<T> = core::result::Result<T, Halt>;
-
-/// Reads bits least-significant-first, as DEFLATE specifies.
-///
-/// Owns its input so that more can be appended mid-stream. Consumed bytes are
-/// dropped by [`BitReader::compact`], which is what keeps a long stream from
-/// accumulating in memory.
-#[derive(Debug, Default)]
-struct BitReader {
-    data: Vec<u8>,
-    /// Index of the next byte to load.
-    position: usize,
-    /// Bits not yet consumed, right-aligned.
-    bits: u64,
-    /// How many bits in `bits` are valid.
-    count: u32,
-    /// Whether the caller has promised there is no more input.
-    ended: bool,
-}
-
-/// A saved reader position, so a step that runs out of input can be rewound.
-#[derive(Debug, Clone, Copy)]
-struct Checkpoint {
-    position: usize,
-    bits: u64,
-    count: u32,
-}
-
-impl BitReader {
-    /// Append more input.
-    fn feed(&mut self, more: &[u8]) {
-        self.data.extend_from_slice(more);
-    }
-
-    /// Declare that no further input will arrive.
-    const fn end(&mut self) {
-        self.ended = true;
-    }
-
-    fn checkpoint(&self) -> Checkpoint {
-        Checkpoint {
-            position: self.position,
-            bits: self.bits,
-            count: self.count,
-        }
-    }
-
-    fn restore(&mut self, at: Checkpoint) {
-        self.position = at.position;
-        self.bits = at.bits;
-        self.count = at.count;
-    }
-
-    /// Drop input that has been consumed and can never be rewound to.
-    ///
-    /// Safe only at a checkpoint boundary, which is where the caller calls it.
-    /// Dropping shifts every unread byte down, so it waits until the consumed
-    /// prefix is both large and at least half the buffer: done after every
-    /// symbol, that shift made decoding quadratic in the input size.
-    fn compact(&mut self) {
-        if self.position >= COMPACT_AT && self.position * 2 >= self.data.len() {
-            self.data.drain(..self.position);
-            self.position = 0;
-        }
-    }
-
-    /// Take back every unconsumed byte, including whole bytes that were
-    /// pulled into the bit buffer but never used.
-    ///
-    /// Whole bytes in `bits` are real input; a partial byte is the padding
-    /// that ends a DEFLATE stream. Forgetting the former is how a trailer
-    /// comes to look one byte short.
-    /// How many whole bytes [`BitReader::drain_unconsumed`] would return.
-    #[cfg_attr(not(feature = "gzip"), allow(dead_code, reason = "used by gzip"))]
-    fn unconsumed_len(&self) -> usize {
-        self.data.len().saturating_sub(self.position) + (self.count / 8) as usize
-    }
-
-    fn drain_unconsumed(&mut self) -> Vec<u8> {
-        // Realign first. Mid-byte, `bits` holds the tail of a partially read
-        // byte in its low positions, so popping eight bits from the low end
-        // would yield a byte straddling two real ones. That padding is exactly
-        // what ends a DEFLATE stream, so discarding it is also correct.
-        self.align();
-        let mut out = Vec::new();
-        while self.count >= 8 {
-            out.push((self.bits & 0xFF) as u8);
-            self.bits >>= 8;
-            self.count -= 8;
-        }
-        if let Some(rest) = self.data.get(self.position..) {
-            out.extend_from_slice(rest);
-        }
-        self.position = self.data.len();
-        out
-    }
-
-    /// Ensure at least `want` bits are buffered, if the input has them.
-    fn fill(&mut self, want: u32) {
-        while self.count < want {
-            let Some(&byte) = self.data.get(self.position) else {
-                break;
-            };
-            self.bits |= u64::from(byte) << self.count;
-            self.position += 1;
-            self.count += 8;
-        }
-    }
-
-    /// Report a shortage as either "wait" or "the stream is truncated".
-    fn short(&self) -> Halt {
-        if self.ended {
-            Halt::Fatal(truncated())
-        } else {
-            Halt::NeedInput
-        }
-    }
-
-    /// Consume `n` bits (`n <= 32`).
-    fn take(&mut self, n: u32) -> Step<u32> {
-        if n == 0 {
-            return Ok(0);
-        }
-        self.fill(n);
-        if self.count < n {
-            return Err(self.short());
-        }
-        // `n <= 32`, so the mask fits and the cast cannot lose bits.
-        let mask = (1_u64 << n) - 1;
-        let value = (self.bits & mask) as u32;
-        self.bits >>= n;
-        self.count -= n;
-        Ok(value)
-    }
-
-    /// Look at up to `n` buffered bits without consuming them.
-    fn peek(&mut self, n: u32) -> u32 {
-        self.fill(n);
-        let mask = (1_u64 << n) - 1;
-        (self.bits & mask) as u32
-    }
-
-    /// Drop `n` already-peeked bits.
-    fn skip(&mut self, n: u32) -> Step<()> {
-        if self.count < n {
-            return Err(self.short());
-        }
-        self.bits >>= n;
-        self.count -= n;
-        Ok(())
-    }
-
-    /// Discard buffered bits back to a byte boundary.
-    fn align(&mut self) {
-        let extra = self.count % 8;
-        self.bits >>= extra;
-        self.count -= extra;
-    }
-
-    /// Take up to `n` whole bytes, which must be byte-aligned already.
-    ///
-    /// Returns fewer than `n` when the input is exhausted, so a stored block
-    /// can be copied across as many feeds as it takes.
-    fn take_bytes_upto(&mut self, n: usize, out: &mut Vec<u8>) -> usize {
-        let mut taken = 0;
-        // Buffered bits are consumed first, then raw input in one run.
-        while taken < n && self.count >= 8 {
-            out.push((self.bits & 0xFF) as u8);
-            self.bits >>= 8;
-            self.count -= 8;
-            taken += 1;
-        }
-        let rest = self.data.get(self.position..).unwrap_or(&[]);
-        let run = rest.get(..(n - taken).min(rest.len())).unwrap_or(&[]);
-        out.extend_from_slice(run);
-        self.position += run.len();
-        taken + run.len()
-    }
-}
 
 /// The error for a stream that ended mid-symbol.
 fn truncated() -> Error {
@@ -260,173 +63,304 @@ fn truncated() -> Error {
 /// The maximum code length DEFLATE permits.
 const MAX_BITS: usize = 15;
 
-/// Code lengths up to this many bits decode with one table lookup.
-const FAST_BITS: u32 = 10;
+/// Literal/length codes up to this many bits decode with one table lookup;
+/// longer ones take a second, in a subtable.
+const LITERAL_BITS: u32 = 11;
+/// The same for distance codes.
+const DISTANCE_BITS: u32 = 9;
+/// The code-length code's lengths are at most seven bits.
+const LENGTHS_BITS: u32 = 7;
 
-/// A canonical Huffman decoding table.
-///
-/// Codes up to [`FAST_BITS`] long, which are nearly all of them in practice,
-/// decode with a single lookup in `fast`. Longer codes fall back to walking
-/// the code length by length, which needs no table-size arithmetic at all;
-/// `fast` is indexed by a masked peek, so every lookup is in bounds by
-/// construction.
-#[derive(Debug, Clone)]
-struct Huffman {
-    /// `counts[n]` is how many codes have length `n`.
-    counts: [u16; MAX_BITS + 1],
-    /// Symbols ordered by code length, then by symbol value.
-    symbols: Vec<u16>,
-    /// Indexed by the next [`FAST_BITS`] input bits: `symbol << 4 | length`
-    /// for a code of at most that length, or 0 for none.
-    fast: Vec<u16>,
+/// Cells in a table, its subtables included: a power of two, so a masked
+/// index needs no bounds check. A subtable is no larger than the codes in it
+/// call for. The most that takes, by zlib's `enough` program, is 2,342 cells
+/// for 288 codes with an 11-bit root and 594 for 32 with a 9-bit one;
+/// [`build`] refuses to pass the end whatever the count.
+const LITERAL_CELLS: usize = 4096;
+const DISTANCE_CELLS: usize = 1024;
+
+// What a table cell holds. Every cell has in its low byte the bits it
+// consumes, extra bits included. Then:
+//
+// - One or two literals: `LITERAL`, their count at bit 24, the bytes at bits
+//   8 and 16, and for two, the length of the first one's code at bit 26.
+// - A length or distance: the length of its code alone at bit 8, so what is
+//   above it in the consumed bits is the extra bits, and its base at bit 16.
+// - `SPECIAL`: the end of the block, a code no symbol has, or a link to a
+//   subtable: its index at bit 16 and its index bits at bit 8.
+const LITERAL: u32 = 1 << 31;
+const SPECIAL: u32 = 1 << 15;
+const END: u32 = SPECIAL | 1 << 14;
+const LINK: u32 = SPECIAL | 1 << 13;
+/// The cell of a code that no symbol has.
+const UNUSED: u32 = SPECIAL;
+
+/// The bits a cell consumes.
+#[inline(always)]
+const fn used(cell: u32) -> u32 {
+    cell & 0xFF
 }
 
-impl Huffman {
-    /// Build a table from per-symbol code lengths (zero meaning "unused").
-    fn new(lengths: &[u8]) -> Result<Self> {
-        let mut counts = [0_u16; MAX_BITS + 1];
-        for &length in lengths {
-            let length = length as usize;
-            if length > MAX_BITS {
-                return Err(Error::malformed(
-                    "deflate",
-                    format!("code length {length} exceeds the {MAX_BITS}-bit maximum"),
-                ));
-            }
-            if let Some(slot) = counts.get_mut(length) {
-                *slot += 1;
-            }
-        }
-        // Length zero means "no code", so it never participates.
-        if let Some(slot) = counts.get_mut(0) {
-            *slot = 0;
-        }
+/// The base of a length or distance cell plus its extra bits, which `bits`
+/// has just above the code.
+#[inline(always)]
+const fn value(cell: u32, bits: u64) -> usize {
+    let extra = (bits & ((1 << used(cell)) - 1)) >> (cell >> 8 & 0xF);
+    (cell >> 16) as usize + extra as usize
+}
 
-        // Reject an over-subscribed table: more codes than the tree can hold.
-        let mut left = 1_i32;
-        for length in 1..=MAX_BITS {
-            left <<= 1;
-            left -= i32::from(counts.get(length).copied().unwrap_or(0));
-            if left < 0 {
-                return Err(Error::malformed(
-                    "deflate",
-                    "Huffman table is over-subscribed",
-                ));
-            }
-        }
+/// Fill `cells` with the decoding table of the canonical code `lengths`
+/// (RFC 1951 §3.2.2; zero meaning "unused"): `1 << root` cells indexed by
+/// the next `root` bits, then the subtables of longer codes. `cell` is a
+/// symbol's cell for a code of the given length.
+fn build(
+    lengths: &[u8],
+    root: u32,
+    cells: &mut [u32],
+    cell: impl Fn(usize, u32) -> u32,
+) -> Result<()> {
+    let mut counts = [0_u16; MAX_BITS + 1];
+    for &length in lengths {
+        let Some(slot) = counts.get_mut(usize::from(length)) else {
+            return Err(Error::malformed(
+                "deflate",
+                format!("code length {length} exceeds the {MAX_BITS}-bit maximum"),
+            ));
+        };
+        *slot += 1;
+    }
+    // Length zero means "no code", so it never participates.
+    counts[0] = 0;
 
-        let mut offsets = [0_u16; MAX_BITS + 2];
-        for length in 1..=MAX_BITS {
-            let next = offsets.get(length).copied().unwrap_or(0)
-                + counts.get(length).copied().unwrap_or(0);
-            if let Some(slot) = offsets.get_mut(length + 1) {
-                *slot = next;
-            }
+    // Reject an over-subscribed table: more codes than the tree can hold.
+    // Within that, each length's codes start where the last one's ended.
+    let mut left = 1_i32;
+    let mut next = [0_u16; MAX_BITS + 2];
+    for (length, &count) in counts.iter().enumerate().skip(1) {
+        left = (left << 1) - i32::from(count);
+        if left < 0 {
+            return Err(Error::malformed(
+                "deflate",
+                "Huffman table is over-subscribed",
+            ));
         }
-
-        let total: usize = counts.iter().map(|&c| c as usize).sum();
-        let mut symbols = vec![0_u16; total];
-        let mut cursor = offsets;
-        for (symbol, &length) in lengths.iter().enumerate() {
-            if length == 0 {
-                continue;
-            }
-            let length = length as usize;
-            let Some(at) = cursor.get_mut(length) else {
-                continue;
-            };
-            let index = *at as usize;
-            *at += 1;
-            if let Some(slot) = symbols.get_mut(index) {
-                // Symbols are `u16`; a DEFLATE alphabet never exceeds 288.
+        let start = next.get(length).copied().unwrap_or(0);
+        if let Some(slot) = next.get_mut(length + 1) {
+            *slot = start + count;
+        }
+    }
+    // The symbols in code order: by length, then by value.
+    let mut sorted = [0_u16; 288];
+    for (symbol, &length) in lengths.iter().enumerate() {
+        if length == 0 {
+            continue;
+        }
+        if let Some(at) = next.get_mut(usize::from(length)) {
+            if let Some(slot) = sorted.get_mut(usize::from(*at)) {
                 *slot = symbol as u16;
             }
+            *at += 1;
         }
+    }
 
-        // Canonical codes (RFC 1951 §3.2.2): within a length, consecutive
-        // in symbol order; each length starts where the previous one ended.
-        let mut next_code = [0_u32; MAX_BITS + 1];
-        let mut code = 0_u32;
-        for length in 1..=MAX_BITS {
-            code = (code + u32::from(counts.get(length - 1).copied().unwrap_or(0))) << 1;
-            if let Some(slot) = next_code.get_mut(length) {
-                *slot = code;
-            }
-        }
-        let mut fast = vec![0_u16; 1 << FAST_BITS];
-        for (symbol, &length) in lengths.iter().enumerate() {
-            let length = u32::from(length);
-            if length == 0 || length > FAST_BITS {
-                continue;
-            }
-            let Some(slot) = next_code.get_mut(length as usize) else {
-                continue;
-            };
-            let code = *slot;
-            *slot += 1;
+    let too_large = || Error::malformed("deflate", "internal: a Huffman table outgrew its cells");
+    let size = 1_usize << root;
+    let Some(main) = cells.get_mut(..size) else {
+        return Err(too_large());
+    };
+    main.fill(UNUSED);
+    let longest = counts.iter().rposition(|&c| c > 0).unwrap_or(0) as u32;
+    // The next free cell, and the subtable being filled: the root cell that
+    // links to it, where it starts and its index bits.
+    let mut free = size;
+    let mut subtable = (usize::MAX, 0_usize, 0_u32);
+    let mut symbols = sorted.iter();
+    let mut code = 0_u32;
+    for length in 1..=longest {
+        let count = u32::from(counts.get(length as usize).copied().unwrap_or(0));
+        for (done, &symbol) in symbols.by_ref().take(count as usize).enumerate() {
             // Codes are sent most-significant bit first, but the reader
-            // peeks least-significant first, so the table is indexed by the
+            // peeks least-significant first, so a table is indexed by the
             // code reversed. Every index whose low `length` bits are that
             // code decodes to this symbol, whatever the bits above them.
-            let reversed = code.reverse_bits() >> (32 - length);
-            let entry = (symbol as u16) << 4 | length as u16;
-            for index in (reversed as usize..fast.len()).step_by(1 << length) {
-                if let Some(cell) = fast.get_mut(index) {
-                    *cell = entry;
+            let reversed = (code.reverse_bits() >> (32 - length)) as usize;
+            code += 1;
+            if length <= root {
+                let filled = cell(usize::from(symbol), length);
+                for slot in cells
+                    .get_mut(reversed..size)
+                    .unwrap_or(&mut [])
+                    .iter_mut()
+                    .step_by(1 << length)
+                {
+                    *slot = filled;
                 }
+                continue;
+            }
+            let prefix = reversed & (size - 1);
+            if subtable.0 != prefix {
+                // Large enough for the codes that share this prefix: the
+                // ones of this length still to come, then longer ones.
+                let mut bits = length - root;
+                let mut room = (1_i32 << bits) - (count as i32 - done as i32);
+                while room > 0 && root + bits < longest {
+                    bits += 1;
+                    let more = counts.get((root + bits) as usize).copied().unwrap_or(0);
+                    room = (room << 1) - i32::from(more);
+                }
+                subtable = (prefix, free, bits);
+                free += 1 << bits;
+                if let Some(slot) = cells.get_mut(prefix) {
+                    *slot = LINK | root | bits << 8 | (subtable.1 as u32) << 16;
+                }
+                cells
+                    .get_mut(subtable.1..free)
+                    .ok_or_else(too_large)?
+                    .fill(UNUSED);
+            }
+            let (_, start, bits) = subtable;
+            let filled = cell(usize::from(symbol), length - root);
+            for slot in cells
+                .get_mut(start + (reversed >> root)..start + (1 << bits))
+                .unwrap_or(&mut [])
+                .iter_mut()
+                .step_by(1 << (length - root))
+            {
+                *slot = filled;
             }
         }
+        code <<= 1;
+    }
+    Ok(())
+}
 
-        Ok(Self {
-            counts,
-            symbols,
-            fast,
+/// A coded block's two decoding tables.
+#[derive(Clone)]
+struct Tables {
+    literals: [u32; LITERAL_CELLS],
+    distances: [u32; DISTANCE_CELLS],
+}
+
+impl core::fmt::Debug for Tables {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Tables").finish_non_exhaustive()
+    }
+}
+
+impl Tables {
+    /// Tables with every code unused.
+    fn new() -> Box<Self> {
+        Box::new(Self {
+            literals: [UNUSED; LITERAL_CELLS],
+            distances: [UNUSED; DISTANCE_CELLS],
         })
     }
 
-    /// Decode one symbol from `reader`.
-    fn decode(&self, reader: &mut BitReader) -> Step<u16> {
-        // A short buffer would let zero padding masquerade as real bits, so
-        // ask for the maximum first and pause if the stream cannot supply it.
-        reader.fill(MAX_BITS as u32);
-        if reader.count < MAX_BITS as u32 && !reader.ended {
-            return Err(Halt::NeedInput);
-        }
-
-        let mut code = 0_i32;
-        let mut first = 0_i32;
-        let mut index = 0_i32;
-        // Peek the maximum, then consume exactly the bits actually used.
-        let peeked = reader.peek(MAX_BITS as u32);
-        let entry = self
-            .fast
-            .get((peeked & ((1 << FAST_BITS) - 1)) as usize)
-            .copied()
-            .unwrap_or(0);
-        if entry != 0 {
-            reader.skip(u32::from(entry & 0xF))?;
-            return Ok(entry >> 4);
-        }
-        for length in 1..=MAX_BITS {
-            // DEFLATE codes are stored most-significant-bit first within the
-            // LSB-first bit stream, so the code is rebuilt bit by bit.
-            code |= ((peeked >> (length - 1)) & 1) as i32;
-            let count = i32::from(self.counts.get(length).copied().unwrap_or(0));
-            if code - first < count {
-                reader.skip(length as u32)?;
-                let position = (index + (code - first)) as usize;
-                return self.symbols.get(position).copied().ok_or_else(|| {
-                    Halt::Fatal(Error::malformed("deflate", "invalid Huffman symbol"))
-                });
+    /// Fill the tables from per-symbol code lengths. `paired` also puts two
+    /// literals in a cell where both codes fit, which takes about as long as
+    /// decoding a thousand symbols and so suits only a long block.
+    fn fill(&mut self, literals: &[u8], distances: &[u8], paired: bool) -> Result<()> {
+        build(
+            literals,
+            LITERAL_BITS,
+            &mut self.literals,
+            |symbol, length| match symbol {
+                0..=255 => LITERAL | 1 << 24 | (symbol as u32) << 8 | length,
+                256 => END | length,
+                _ => coded_value(&LENGTH_BASE, &LENGTH_EXTRA, symbol - 257, length),
+            },
+        )?;
+        build(
+            distances,
+            DISTANCE_BITS,
+            &mut self.distances,
+            |symbol, length| coded_value(&DISTANCE_BASE, &DISTANCE_EXTRA, symbol, length),
+        )?;
+        if paired {
+            // From the top, so the cell for the bits after the first code,
+            // which comes earlier in the table, still holds one literal.
+            for index in (0..1_usize << LITERAL_BITS).rev() {
+                let first = self.literals.get(index).copied().unwrap_or(UNUSED);
+                if first & LITERAL == 0 {
+                    continue;
+                }
+                let second = self
+                    .literals
+                    .get(index >> used(first))
+                    .copied()
+                    .unwrap_or(UNUSED);
+                let both = used(first) + used(second);
+                if second & LITERAL != 0 && both <= LITERAL_BITS {
+                    if let Some(slot) = self.literals.get_mut(index) {
+                        *slot = LITERAL
+                            | used(first) << 26
+                            | 2 << 24
+                            | (second >> 8 & 0xFF) << 16
+                            | (first & 0xFF00)
+                            | both;
+                    }
+                }
             }
-            index += count;
-            first = (first + count) << 1;
-            code <<= 1;
         }
-        Err(Halt::Fatal(Error::malformed(
-            "deflate",
-            "no Huffman code matched within 15 bits",
-        )))
+        Ok(())
+    }
+
+    /// The fixed code's tables (RFC 1951 §3.2.6).
+    fn fixed() -> Result<Box<Self>> {
+        let mut lengths = [8_u8; 288];
+        for (symbol, slot) in lengths.iter_mut().enumerate() {
+            match symbol {
+                144..=255 => *slot = 9,
+                256..=279 => *slot = 7,
+                _ => {}
+            }
+        }
+        let mut tables = Self::new();
+        tables.fill(&lengths, &[5_u8; 30], true)?;
+        Ok(tables)
+    }
+
+    /// The literal/length cell for the next bits, subtable followed: its
+    /// `used` counts from the start of the code.
+    #[inline]
+    fn literal(&self, bits: u64) -> u32 {
+        follow(&self.literals, LITERAL_BITS, bits)
+    }
+
+    /// The same for a distance.
+    #[inline]
+    fn distance(&self, bits: u64) -> u32 {
+        follow(&self.distances, DISTANCE_BITS, bits)
+    }
+}
+
+/// The cell of a length or distance symbol, or `UNUSED` and the length for
+/// the symbols that take part in the fixed code but never occur (286, 287).
+fn coded_value(bases: &[u16], extras: &[u8], index: usize, length: u32) -> u32 {
+    match (bases.get(index), extras.get(index)) {
+        (Some(&base), Some(&extra)) => {
+            u32::from(base) << 16 | length << 8 | (length + u32::from(extra))
+        }
+        _ => UNUSED | length,
+    }
+}
+
+/// Look `bits` up in a table with `root` index bits, and in the subtable the
+/// cell links to if it does. A subtable's cells count bits from the end of
+/// the root's, so those are added to both of its lengths.
+#[inline]
+fn follow<const N: usize>(cells: &[u32; N], root: u32, bits: u64) -> u32 {
+    let at = |index: usize| cells.get(index & (N - 1)).copied().unwrap_or(UNUSED);
+    let cell = at((bits & ((1 << root) - 1)) as usize);
+    if cell & (LITERAL | LINK) != LINK {
+        return cell;
+    }
+    let index = (bits >> root) & ((1 << (cell >> 8 & 0xF)) - 1);
+    let inner = at((cell >> 16) as usize + index as usize);
+    if inner & (LITERAL | SPECIAL) != 0 {
+        inner + root
+    } else {
+        inner + (root | root << 8)
     }
 }
 
@@ -454,25 +388,6 @@ const CODE_LENGTH_ORDER: [usize; 19] = [
     16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
 ];
 
-/// The fixed literal/length table from RFC 1951 §3.2.6.
-fn fixed_literal_table() -> Result<Huffman> {
-    let mut lengths = [0_u8; 288];
-    for (symbol, slot) in lengths.iter_mut().enumerate() {
-        *slot = match symbol {
-            0..=143 => 8,
-            144..=255 => 9,
-            256..=279 => 7,
-            _ => 8,
-        };
-    }
-    Huffman::new(&lengths)
-}
-
-/// The fixed distance table: 30 codes of 5 bits each.
-fn fixed_distance_table() -> Result<Huffman> {
-    Huffman::new(&[5_u8; 30])
-}
-
 /// Where the decoder is in the block structure.
 #[derive(Debug)]
 enum State {
@@ -480,13 +395,9 @@ enum State {
     BlockHeader,
     /// Inside a stored block with `remaining` bytes still to copy.
     Stored { remaining: usize, last: bool },
-    /// Inside a Huffman-coded block: `tables` is `None` for the fixed
-    /// code, which the inflater builds once and shares, or the block's own
-    /// dynamic tables.
-    Coded {
-        tables: Option<Box<(Huffman, Huffman)>>,
-        last: bool,
-    },
+    /// Inside a Huffman-coded block, with the `fixed` code or the dynamic
+    /// one its header gave.
+    Coded { fixed: bool, last: bool },
     /// The final block has ended.
     Done,
 }
@@ -502,11 +413,19 @@ pub struct Inflater {
     reader: BitReader,
     state: State,
     /// The fixed-code tables, once a fixed block has needed them.
-    fixed: Option<Box<(Huffman, Huffman)>>,
+    fixed: Option<Box<Tables>>,
+    /// The current dynamic block's tables, whose memory every one reuses.
+    dynamic: Option<Box<Tables>>,
     /// Pending output at which decoding pauses (see `decode_bounded`).
     yield_at: usize,
-    /// Retained history plus not-yet-drained output.
+    /// Whether the caller has promised there is no more input.
+    ended: bool,
+    /// How much input [`Inflater::advance`] feeds the reader at a time.
+    pieces: Pieces,
+    /// Retained history plus not-yet-drained output, up to `filled`; what is
+    /// beyond is zeroed room for more, so that decoding writes to a slice.
     window: Vec<u8>,
+    filled: usize,
     /// Index into `window` of the first byte not yet handed to the caller.
     pending: usize,
     /// Total bytes ever produced, which is what `limit` bounds.
@@ -522,8 +441,12 @@ impl Inflater {
             reader: BitReader::default(),
             state: State::BlockHeader,
             fixed: None,
+            dynamic: None,
             yield_at: usize::MAX,
+            ended: false,
+            pieces: Pieces::new(),
             window: Vec::new(),
+            filled: 0,
             pending: 0,
             produced: 0,
             limit,
@@ -537,7 +460,7 @@ impl Inflater {
 
     /// Declare that no further compressed bytes will arrive.
     pub const fn end_of_input(&mut self) {
-        self.reader.end();
+        self.ended = true;
     }
 
     /// Whether the final block has been decoded.
@@ -557,21 +480,14 @@ impl Inflater {
     /// Exposed so callers can assert the streaming guarantee rather than
     /// trust it: a drained inflater retains the 32 KiB window and no more.
     #[must_use]
-    pub fn retained(&self) -> usize {
-        self.window.len()
+    pub const fn retained(&self) -> usize {
+        self.filled
     }
 
-    /// Take back compressed bytes that were fed in but are not part of the
-    /// DEFLATE stream — for zlib, that is the Adler-32 trailer.
-    /// How many fed bytes have not been consumed yet: once the stream ends,
-    /// exactly what [`Inflater::drain_unconsumed_input`] returns.
-    #[cfg_attr(not(feature = "gzip"), allow(dead_code, reason = "used by gzip"))]
-    pub(crate) fn unconsumed_input(&self) -> usize {
+    /// How much input is held unread.
+    #[cfg(all(test, feature = "gzip"))]
+    pub(crate) fn unread(&self) -> usize {
         self.reader.unconsumed_len()
-    }
-
-    pub(crate) fn drain_unconsumed_input(&mut self) -> Vec<u8> {
-        self.reader.drain_unconsumed()
     }
 
     /// Take everything decoded since the last call.
@@ -583,12 +499,54 @@ impl Inflater {
         // Copied, not moved: delivered bytes are still back-reference history
         // until they fall out of the window. Moving them out is how a
         // long-range reference comes to point at nothing.
-        let out = self.window.get(self.pending..).unwrap_or(&[]).to_vec();
-        if self.window.len() > WINDOW {
-            self.window.drain(..self.window.len() - WINDOW);
-        }
-        self.pending = self.window.len();
+        let out = self.waiting().to_vec();
+        self.pending = self.filled;
+        self.slide();
         out
+    }
+
+    /// The output decoded since it was last taken.
+    pub(crate) fn waiting(&self) -> &[u8] {
+        self.window.get(self.pending..self.filled).unwrap_or(&[])
+    }
+
+    /// Mark the first `count` bytes of [`Inflater::waiting`] taken.
+    ///
+    /// Moving the window down costs a copy of all of it, so that waits until
+    /// as much again has been taken: many small takes cost no more in all
+    /// than a few large ones.
+    pub(crate) fn take(&mut self, count: usize) {
+        self.pending = self.filled.min(self.pending + count);
+        if self.pending >= 2 * WINDOW {
+            self.slide();
+        }
+    }
+
+    /// Drop what is out of reach of any back-reference to come.
+    fn slide(&mut self) {
+        let drop = self.pending.saturating_sub(WINDOW);
+        if drop > 0 {
+            self.window.copy_within(drop..self.filled, 0);
+            self.filled -= drop;
+            self.pending -= drop;
+        }
+    }
+
+    /// Decode from `input` as [`Stream::advance`] does. What it has used at
+    /// the end of the stream is exactly the stream.
+    pub(crate) fn advance(&mut self, input: &[u8], want: usize) -> Result<(usize, Stage)> {
+        let mut used = 0;
+        loop {
+            let paused = self.decode_bounded(want)?;
+            if paused || self.is_finished() {
+                used = self.pieces.settle(&mut self.reader, used);
+                let stage = if paused { Stage::Working } else { Stage::Ended };
+                return Ok((used, stage));
+            }
+            if !self.pieces.feed(&mut self.reader, input, &mut used) {
+                return Ok((used, Stage::Hungry));
+            }
+        }
     }
 
     /// Decode as far as the buffered input allows.
@@ -602,17 +560,20 @@ impl Inflater {
         self.decode_bounded(usize::MAX).map(|_| ())
     }
 
-    /// Decode everything the buffered input allows into `out`, draining every
-    /// [`DRAIN`] bytes, so the inflater holds no more than its window and one
-    /// drain's worth however far the input expands.
-    pub(crate) fn decode_into(&mut self, out: &mut Vec<u8>) -> Result<()> {
-        loop {
-            let paused = self.decode_bounded(DRAIN)?;
-            out.extend_from_slice(&self.take_output());
-            if !paused {
-                return Ok(());
-            }
+    /// Decode everything into one buffer and return it, handing each piece
+    /// to `seen` while it is still in the cache. For a whole stream at once:
+    /// the output is decoded in place rather than copied out of a window.
+    fn decode_whole(&mut self, mut seen: impl FnMut(&[u8])) -> Result<Vec<u8>> {
+        while self.decode_bounded(CHUNK)? {
+            seen(self.waiting());
+            self.pending = self.filled;
         }
+        seen(self.waiting());
+        let mut out = core::mem::take(&mut self.window);
+        out.truncate(self.filled);
+        self.filled = 0;
+        self.pending = 0;
+        Ok(out)
     }
 
     /// Decode until the input runs out or at least `max_pending` bytes of
@@ -627,7 +588,7 @@ impl Inflater {
             if matches!(self.state, State::Done) {
                 return Ok(false);
             }
-            if self.window.len() - self.pending >= max_pending {
+            if self.filled - self.pending >= max_pending {
                 return Ok(true);
             }
             let at = self.reader.checkpoint();
@@ -636,6 +597,7 @@ impl Inflater {
                     // Only past a completed step is consumed input unreachable.
                     self.reader.compact();
                 }
+                Err(Halt::NeedInput) if self.ended => return Err(truncated()),
                 Err(Halt::NeedInput) => {
                     self.reader.restore(at);
                     return Ok(false);
@@ -674,17 +636,14 @@ impl Inflater {
                         // of many tiny fixed blocks would otherwise cost a
                         // table build per ten bits.
                         if self.fixed.is_none() {
-                            self.fixed =
-                                Some(Box::new((fixed_literal_table()?, fixed_distance_table()?)));
+                            self.fixed = Some(Tables::fixed()?);
                         }
-                        State::Coded { tables: None, last }
+                        State::Coded { fixed: true, last }
                     }
                     2 => {
-                        let tables = read_dynamic_tables(&mut self.reader)?;
-                        State::Coded {
-                            tables: Some(Box::new(tables)),
-                            last,
-                        }
+                        let tables = self.dynamic.get_or_insert_with(Tables::new);
+                        read_dynamic_tables(&mut self.reader, tables)?;
+                        State::Coded { fixed: false, last }
                     }
                     _ => {
                         return Err(Halt::Fatal(Error::malformed(
@@ -705,10 +664,17 @@ impl Inflater {
                     };
                     return Ok(());
                 }
-                let taken = self.reader.take_bytes_upto(remaining, &mut self.window);
+                let available = remaining.min(self.reader.unconsumed_len());
+                make_room(&mut self.window, self.filled, available, available);
+                let room = self
+                    .window
+                    .get_mut(self.filled..self.filled + available)
+                    .unwrap_or(&mut []);
+                let taken = self.reader.take_bytes(room);
+                self.filled += taken;
                 self.produced += taken;
                 if taken == 0 {
-                    return Err(self.reader.short());
+                    return Err(Halt::NeedInput);
                 }
                 self.state = State::Stored {
                     remaining: remaining - taken,
@@ -728,33 +694,59 @@ impl Inflater {
     /// and the next step pauses at once. Decoding a run per step, rather than
     /// one symbol, keeps the per-step bookkeeping off the hot path.
     fn step_coded(&mut self) -> Step<()> {
-        let Self {
-            reader,
-            state,
-            window,
-            produced,
-            limit,
-            fixed,
-            pending,
-            yield_at,
-            ..
-        } = self;
-        let State::Coded { tables, last } = state else {
+        let State::Coded { fixed, last } = self.state else {
             return Ok(());
         };
-        let Some((literals, distances)) = tables.as_deref().or(fixed.as_deref()) else {
+        let tables = if fixed { &self.fixed } else { &self.dynamic };
+        let Some(tables) = tables.as_deref() else {
             return Ok(());
         };
+        let reader = &mut self.reader;
         let mut progressed = false;
         loop {
             // Pause mid-block once enough output waits, so a caller that
             // drains between calls bounds what is held.
-            if progressed && window.len() - *pending >= *yield_at {
+            let waiting = self.filled - self.pending;
+            if progressed && waiting >= self.yield_at {
                 return Ok(());
             }
+            // Room is made for as much as may be held at the pause, one match
+            // past `yield_at`. The fast path, whose copies need more than
+            // they fill, stops short of that and the careful one gets there.
+            let wanted = (self.yield_at - waiting.min(self.yield_at))
+                .saturating_add(MAX_MATCH)
+                .min(self.limit - self.produced);
+            if wanted >= FAST_ROOM && reader.available() >= FAST_INPUT {
+                make_room(&mut self.window, self.filled, FAST_ROOM, wanted);
+                let end = self.window.len().min(self.filled.saturating_add(wanted));
+                let before = self.filled;
+                let room = self.window.get_mut(..end).unwrap_or(&mut []);
+                let ended = decode_fast(reader, tables, room, &mut self.filled);
+                // Counted even on an error: what came before it is output.
+                self.produced += self.filled - before;
+                let ended = ended?;
+                progressed |= self.filled > before;
+                if ended {
+                    break;
+                }
+            }
+            // Near an edge, or at whatever stopped the fast path.
             let at = reader.checkpoint();
-            match decode_symbol(reader, literals, distances, window, produced, *limit) {
-                Ok(true) => progressed = true,
+            make_room(&mut self.window, self.filled, MAX_MATCH, MAX_MATCH);
+            let before = self.filled;
+            let symbol = decode_symbol(
+                reader,
+                tables,
+                &mut self.window,
+                &mut self.filled,
+                self.produced,
+                self.limit,
+            );
+            match symbol {
+                Ok(true) => {
+                    self.produced += self.filled - before;
+                    progressed = true;
+                }
                 Ok(false) => break,
                 Err(Halt::NeedInput) => {
                     reader.restore(at);
@@ -767,7 +759,7 @@ impl Inflater {
                 Err(fatal) => return Err(fatal),
             }
         }
-        *state = if *last {
+        self.state = if last {
             State::Done
         } else {
             State::BlockHeader
@@ -792,90 +784,258 @@ fn check_limit(produced: usize, adding: usize, limit: usize) -> Step<()> {
     Ok(())
 }
 
-/// Decode one literal or back-reference into `window`.
-///
-/// Returns `false` at the end of the block. Nothing is written until every
-/// bit of the symbol has been read, so a pause leaves `window` untouched.
-fn decode_symbol(
-    reader: &mut BitReader,
-    literals: &Huffman,
-    distances: &Huffman,
-    window: &mut Vec<u8>,
-    produced: &mut usize,
-    limit: usize,
-) -> Step<bool> {
-    let symbol = literals.decode(reader)?;
-    match symbol {
-        // A literal byte.
-        0..=255 => {
-            check_limit(*produced, 1, limit)?;
-            window.push(symbol as u8);
-            *produced += 1;
-            Ok(true)
-        }
-        // End of block.
-        256 => Ok(false),
-        // A back-reference.
-        257..=285 => {
-            let index = symbol as usize - 257;
-            let base = LENGTH_BASE
-                .get(index)
-                .copied()
-                .ok_or_else(|| Halt::Fatal(Error::malformed("deflate", "invalid length code")))?;
-            let extra = LENGTH_EXTRA.get(index).copied().unwrap_or(0);
-            let length = base as usize + reader.take(u32::from(extra))? as usize;
+/// The most a match covers.
+const MAX_MATCH: usize = 258;
+/// The most bits a symbol takes: a length code, its extra bits, a distance
+/// code and its extra bits.
+const SYMBOL_BITS: u32 = 15 + 5 + 15 + 13;
+/// The input [`decode_fast`] needs before each round: two eight-byte loads,
+/// the second up to seven bytes on from the first.
+const FAST_INPUT: usize = 16;
+/// The room it needs before each round: three pairs of literals, a match,
+/// and what a wide copy writes past it.
+const FAST_ROOM: usize = 6 + MAX_MATCH + SLACK;
+/// How much room to add to the output at a time.
+const GROWTH: usize = CHUNK + MAX_MATCH;
 
-            let distance_symbol = distances.decode(reader)? as usize;
-            let distance_base = DISTANCE_BASE
-                .get(distance_symbol)
-                .copied()
-                .ok_or_else(|| Halt::Fatal(Error::malformed("deflate", "invalid distance code")))?;
-            let distance_extra = DISTANCE_EXTRA.get(distance_symbol).copied().unwrap_or(0);
-            let distance =
-                distance_base as usize + reader.take(u32::from(distance_extra))? as usize;
-
-            // The reference must land inside what has already been emitted.
-            // This is the check whose absence is the classic decompressor
-            // out-of-bounds read. Comparing against the retained window
-            // rather than total output is what makes it still correct once
-            // old output has been drained away.
-            if distance == 0 || distance > window.len() {
-                return Err(Halt::Fatal(Error::malformed(
-                    "deflate",
-                    format!(
-                        "back-reference of distance {distance} points before the start of \
-                         the {produced} bytes decoded so far"
-                    ),
-                )));
-            }
-            check_limit(*produced, length, limit)?;
-
-            // Overlapping references are legal and are how DEFLATE encodes
-            // runs: output byte `i` is byte `i - distance`, which may itself
-            // have been written by this copy. Everything from `start` on is
-            // periodic with period `distance`, so copying it from `start`
-            // again continues the run correctly — and each piece doubles, so
-            // a long run takes a handful of copies, and a reference that does
-            // not overlap takes one.
-            let start = window.len() - distance;
-            let mut remaining = length;
-            while remaining > 0 {
-                let piece = remaining.min(window.len() - start);
-                window.extend_from_within(start..start + piece);
-                remaining -= piece;
-            }
-            *produced += length;
-            Ok(true)
-        }
-        _ => Err(Halt::Fatal(Error::malformed(
-            "deflate",
-            format!("literal/length symbol {symbol} is out of range"),
-        ))),
+/// Extend `window` to hold at least `need` bytes past `filled`; if it does
+/// not yet, then `want`, up to [`GROWTH`].
+#[inline]
+fn make_room(window: &mut Vec<u8>, filled: usize, need: usize, want: usize) {
+    if window.len() - filled < need {
+        window.resize(filled + want.clamp(need, GROWTH.max(need)), 0);
     }
 }
 
-/// Read the code-length-coded tables of a dynamic block.
-fn read_dynamic_tables(reader: &mut BitReader) -> Step<(Huffman, Huffman)> {
+#[cold]
+fn bad_literal() -> Error {
+    Error::malformed("deflate", "invalid literal/length code")
+}
+
+#[cold]
+fn bad_distance() -> Error {
+    Error::malformed("deflate", "invalid distance code")
+}
+
+#[cold]
+fn too_far(distance: usize) -> Error {
+    Error::malformed(
+        "deflate",
+        format!("a back-reference of distance {distance} points before the start of the output"),
+    )
+}
+
+/// Decode a coded block's symbols from `reader` onto `out` at `filled`,
+/// which also is how far back a match may reach, until the input or the room
+/// gets short. Returns whether the block ended. On an error `filled` is just
+/// past the last good symbol, as the careful path leaves it, but the reader
+/// is of no more use.
+///
+/// Each round refills the bit buffer to at least 56 bits, then takes either
+/// up to three literal cells (33 bits), or a length and distance (48 bits),
+/// after a second refill if literals came first.
+#[inline(never)]
+fn decode_fast(
+    reader: &mut BitReader,
+    tables: &Tables,
+    out: &mut [u8],
+    filled: &mut usize,
+) -> Result<bool> {
+    let Some(last) = out.len().checked_sub(FAST_ROOM) else {
+        return Ok(false);
+    };
+    let input = reader.data.as_slice();
+    let Some(last_input) = input.len().checked_sub(FAST_INPUT) else {
+        return Ok(false);
+    };
+    let (mut next, mut bits, mut count) = (reader.position, reader.bits, reader.count);
+    let mut at = *filled;
+
+    // Bits above `count` are always the stream's own, so or-ing the same
+    // bytes over them again changes nothing.
+    macro_rules! refill {
+        () => {
+            if let Some(word) = input.get(next..).and_then(|rest| rest.first_chunk::<8>()) {
+                bits |= u64::from_le_bytes(*word) << (count & 63);
+                next += ((63 - count) >> 3) as usize;
+                count |= 56;
+            }
+        };
+    }
+    macro_rules! consume {
+        ($cell:expr) => {
+            bits = bits.wrapping_shr($cell);
+            count = count.wrapping_sub(used($cell));
+        };
+    }
+    let literal_at = |bits: u64| {
+        tables
+            .literals
+            .get(bits as usize & ((1 << LITERAL_BITS) - 1))
+            .copied()
+            .unwrap_or(UNUSED)
+    };
+
+    let ended = 'block: loop {
+        if at > last || next > last_input {
+            break Ok(false);
+        }
+        refill!();
+        let mut cell = literal_at(bits);
+        if cell & LITERAL != 0 {
+            for _ in 0..2 {
+                consume!(cell);
+                at += put_literals(out, at, cell);
+                cell = literal_at(bits);
+                if cell & LITERAL == 0 {
+                    break;
+                }
+            }
+            if cell & LITERAL != 0 {
+                consume!(cell);
+                at += put_literals(out, at, cell);
+                continue;
+            }
+            refill!();
+        }
+        if cell & SPECIAL != 0 {
+            cell = tables.literal(bits);
+            if cell & LITERAL != 0 {
+                consume!(cell);
+                at += put_literals(out, at, cell);
+                continue;
+            }
+            if cell & END == END {
+                consume!(cell);
+                break 'block Ok(true);
+            }
+            if cell & SPECIAL != 0 {
+                break Err(bad_literal());
+            }
+        }
+        let length = value(cell, bits);
+        consume!(cell);
+        let mut cell = tables
+            .distances
+            .get(bits as usize & ((1 << DISTANCE_BITS) - 1))
+            .copied()
+            .unwrap_or(UNUSED);
+        if cell & SPECIAL != 0 {
+            cell = tables.distance(bits);
+            if cell & SPECIAL != 0 {
+                break Err(bad_distance());
+            }
+        }
+        let distance = value(cell, bits);
+        consume!(cell);
+        // The reference must land inside what has already been emitted. This
+        // is the check whose absence is the classic decompressor
+        // out-of-bounds read. Comparing against the retained window rather
+        // than total output keeps it correct once old output is dropped.
+        let Some(from) = at.checked_sub(distance) else {
+            break Err(too_far(distance));
+        };
+        copy_wide(out, from, at, length);
+        at += length;
+    };
+
+    reader.position = next;
+    reader.count = count;
+    // Past `count` there must be zeros again, for the careful path.
+    reader.bits = bits & ((1_u64 << count) - 1);
+    *filled = at;
+    ended
+}
+
+/// Write a cell's literals at `at`, and return how many it has. It always
+/// writes two bytes, the second to be overwritten if there is one.
+#[inline(always)]
+fn put_literals(out: &mut [u8], at: usize, cell: u32) -> usize {
+    if let Some(slot) = out.get_mut(at..).and_then(|o| o.first_chunk_mut::<2>()) {
+        *slot = ((cell >> 8) as u16).to_le_bytes();
+    }
+    (cell >> 24 & 3) as usize
+}
+
+/// Decode one literal or back-reference into `window` at `filled`, which
+/// must have room for the longest match.
+///
+/// Returns `false` at the end of the block. Nothing is taken or written until
+/// every bit of the symbol is there, so a pause leaves both untouched.
+fn decode_symbol(
+    reader: &mut BitReader,
+    tables: &Tables,
+    window: &mut [u8],
+    filled: &mut usize,
+    produced: usize,
+    limit: usize,
+) -> Step<bool> {
+    // What the input does not have stays zero. A cell found with the help
+    // of such bits is right only if it uses none of them. But a code no
+    // symbol has is none whatever they turn out to be: the unassigned ones
+    // come after all others, and with zeros this is the first it could be.
+    reader.fill(SYMBOL_BITS);
+    let (bits, count) = (reader.bits, reader.count);
+    let cell = tables.literal(bits);
+    if cell & LITERAL != 0 {
+        // One literal of a pair at a time: it may be all the input holds.
+        let length = match cell >> 24 & 3 {
+            2 => cell >> 26 & 0xF,
+            _ => used(cell),
+        };
+        if length > count {
+            return Err(Halt::NeedInput);
+        }
+        check_limit(produced, 1, limit)?;
+        if let Some(slot) = window.get_mut(*filled) {
+            *slot = (cell >> 8) as u8;
+        }
+        *filled += 1;
+        reader.skip(length)?;
+        return Ok(true);
+    }
+    if used(cell) > count {
+        return Err(Halt::NeedInput);
+    }
+    if cell & END == END {
+        reader.skip(used(cell))?;
+        return Ok(false);
+    }
+    if cell & SPECIAL != 0 {
+        return Err(Halt::Fatal(bad_literal()));
+    }
+    let length = value(cell, bits);
+    let (bits, count) = (bits >> used(cell), count - used(cell));
+    let far = tables.distance(bits);
+    if used(far) > count {
+        return Err(Halt::NeedInput);
+    }
+    if far & SPECIAL != 0 {
+        return Err(Halt::Fatal(bad_distance()));
+    }
+    let distance = value(far, bits);
+    let Some(start) = filled.checked_sub(distance) else {
+        return Err(Halt::Fatal(too_far(distance)));
+    };
+    check_limit(produced, length, limit)?;
+    // Everything from `start` on is periodic with period `distance`, so
+    // copying it from `start` again continues the run correctly, and each
+    // piece doubles: a long run takes a handful of copies.
+    let end = *filled + length;
+    while *filled < end {
+        let piece = (end - *filled).min(*filled - start);
+        if *filled + piece > window.len() {
+            break;
+        }
+        window.copy_within(start..start + piece, *filled);
+        *filled += piece;
+    }
+    reader.skip(used(cell) + used(far))?;
+    Ok(true)
+}
+
+/// Read a dynamic block's code lengths (§3.2.7) and fill `tables`.
+fn read_dynamic_tables(reader: &mut BitReader, tables: &mut Tables) -> Step<()> {
     let literal_count = reader.take(5)? as usize + 257;
     let distance_count = reader.take(5)? as usize + 1;
     let code_length_count = reader.take(4)? as usize + 4;
@@ -887,83 +1047,77 @@ fn read_dynamic_tables(reader: &mut BitReader) -> Step<(Huffman, Huffman)> {
     }
 
     let mut code_lengths = [0_u8; 19];
-    for index in 0..code_length_count {
+    for &position in CODE_LENGTH_ORDER.iter().take(code_length_count) {
         let bits = reader.take(3)? as u8;
-        let Some(&position) = CODE_LENGTH_ORDER.get(index) else {
-            break;
-        };
         if let Some(slot) = code_lengths.get_mut(position) {
             *slot = bits;
         }
     }
-    let code_length_table = Huffman::new(&code_lengths)?;
+    let mut cells = [UNUSED; 1 << LENGTHS_BITS];
+    build(&code_lengths, LENGTHS_BITS, &mut cells, |symbol, length| {
+        (symbol as u32) << 16 | length
+    })?;
 
     // The two tables are coded as one run, so repeats may straddle the seam.
     let total = literal_count + distance_count;
-    let mut lengths = vec![0_u8; total];
+    let mut lengths = [0_u8; 288 + 30];
     let mut index = 0;
     while index < total {
-        let symbol = code_length_table.decode(reader)?;
-        match symbol {
-            0..=15 => {
-                if let Some(slot) = lengths.get_mut(index) {
-                    *slot = symbol as u8;
-                }
-                index += 1;
-            }
+        // A code of up to 7 bits, then up to 7 bits of repeat count.
+        reader.fill(2 * LENGTHS_BITS);
+        let at = reader.bits as usize & ((1 << LENGTHS_BITS) - 1);
+        let cell = cells.get(at).copied().unwrap_or(UNUSED);
+        if used(cell) > reader.count {
+            return Err(Halt::NeedInput);
+        }
+        if cell & SPECIAL != 0 {
+            return Err(Halt::Fatal(Error::malformed(
+                "deflate",
+                "invalid code length code",
+            )));
+        }
+        reader.skip(used(cell))?;
+        let (value, repeat) = match cell >> 16 {
             16 => {
                 // Repeat the previous length 3..=6 times.
                 let previous = index
                     .checked_sub(1)
-                    .and_then(|i| lengths.get(i).copied())
+                    .and_then(|i: usize| lengths.get(i).copied())
                     .ok_or_else(|| {
                         Halt::Fatal(Error::malformed(
                             "deflate",
                             "repeat code with no previous length",
                         ))
                     })?;
-                let repeat = reader.take(2)? as usize + 3;
-                fill(&mut lengths, &mut index, previous, repeat, total)?;
+                (previous, reader.take(2)? as usize + 3)
             }
-            17 => {
-                let repeat = reader.take(3)? as usize + 3;
-                fill(&mut lengths, &mut index, 0, repeat, total)?;
-            }
-            18 => {
-                let repeat = reader.take(7)? as usize + 11;
-                fill(&mut lengths, &mut index, 0, repeat, total)?;
-            }
-            _ => {
-                return Err(Halt::Fatal(Error::malformed(
-                    "deflate",
-                    "invalid code length symbol",
-                )));
-            }
-        }
+            17 => (0, reader.take(3)? as usize + 3),
+            18 => (0, reader.take(7)? as usize + 11),
+            length => (length as u8, 1),
+        };
+        let run = lengths
+            .get_mut(..total)
+            .and_then(|l| l.get_mut(index..index + repeat));
+        let Some(run) = run else {
+            return Err(Halt::Fatal(Error::malformed(
+                "deflate",
+                "code length repeat runs past the end of the table",
+            )));
+        };
+        run.fill(value);
+        index += repeat;
     }
 
-    let (literal_lengths, distance_lengths) = lengths.split_at(literal_count);
-    let literals = Huffman::new(literal_lengths)?;
-    let distances = Huffman::new(distance_lengths)?;
-    Ok((literals, distances))
-}
-
-/// Write `value` into `lengths` `repeat` times, refusing to overrun.
-fn fill(lengths: &mut [u8], index: &mut usize, value: u8, repeat: usize, total: usize) -> Step<()> {
-    if *index + repeat > total {
-        return Err(Halt::Fatal(Error::malformed(
-            "deflate",
-            "code length repeat runs past the end of the table",
-        )));
-    }
-    for _ in 0..repeat {
-        if let Some(slot) = lengths.get_mut(*index) {
-            *slot = value;
-        }
-        *index += 1;
-    }
+    let (literals, rest) = lengths.split_at(literal_count);
+    let distances = rest.get(..distance_count).unwrap_or(&[]);
+    let paired = reader.available() >= PAIRED_INPUT;
+    tables.fill(literals, distances, paired)?;
     Ok(())
 }
+
+/// With less input than this, a block is too short for pairing literals in
+/// its table to pay.
+const PAIRED_INPUT: usize = 2048;
 
 /// Decompress a raw DEFLATE stream, refusing to exceed `limit` output bytes.
 ///
@@ -979,11 +1133,11 @@ pub fn inflate_to(data: &[u8], limit: usize) -> Result<Vec<u8>> {
     let mut inflater = Inflater::new(limit);
     inflater.feed(data);
     inflater.end_of_input();
-    inflater.decode()?;
+    let out = inflater.decode_whole(|_| {})?;
     if !inflater.is_finished() {
         return Err(truncated());
     }
-    Ok(inflater.take_output())
+    Ok(out)
 }
 
 /// An incremental zlib (RFC 1950) decompressor.
@@ -993,13 +1147,14 @@ pub fn inflate_to(data: &[u8], limit: usize) -> Result<Vec<u8>> {
 /// verifying it costs nothing extra and does not require retaining the output.
 #[derive(Debug)]
 pub struct ZlibStream {
-    life: crate::lifecycle::Lifecycle,
+    life: Lifecycle,
+    /// The header, as it arrives.
     header: Vec<u8>,
     inflater: Inflater,
     adler: Adler32,
-    /// The trailer, accumulated once the deflate stream is finished.
+    /// The trailer, as it arrives once the deflate stream is finished.
     trailer: Vec<u8>,
-    ended: bool,
+    exact: bool,
 }
 
 impl ZlibStream {
@@ -1008,12 +1163,24 @@ impl ZlibStream {
     pub fn new(limit: usize) -> Self {
         Self {
             header: Vec::with_capacity(2),
-            life: crate::lifecycle::Lifecycle::default(),
+            life: Lifecycle::default(),
             inflater: Inflater::new(limit),
             adler: Adler32::new(),
             trailer: Vec::with_capacity(4),
-            ended: false,
+            exact: false,
         }
+    }
+
+    /// Hold the input to exactly one stream: a byte after the Adler-32 is an
+    /// error, where by default it is ignored.
+    ///
+    /// The default suits containers that pad what follows a stream (PDF);
+    /// this suits a transport whose input *is* the stream, such as HTTP's
+    /// `Content-Encoding` or the web's `DecompressionStream`.
+    #[must_use]
+    pub const fn exact(mut self) -> Self {
+        self.exact = true;
+        self
     }
 
     /// Supply more compressed bytes and return whatever they decoded to.
@@ -1026,11 +1193,18 @@ impl ZlibStream {
     /// Returns [`crate::Error`] for malformed input, output beyond the
     /// limit, input after `finish`, or an earlier error.
     pub fn push(&mut self, data: &[u8]) -> Result<Vec<u8>> {
-        if let Some(answer) = self.life.before_push(data, "zlib") {
-            return answer;
-        }
-        let result = self.push_inner(data);
-        self.life.record(result, false)
+        lifecycle::push(self, data)
+    }
+
+    /// Decode from `input` into `output`, stopping when it is full: see
+    /// [`Progress`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::push`], once the output before the error has been handed
+    /// over.
+    pub fn decode_into(&mut self, input: &[u8], output: &mut [u8]) -> Result<Progress> {
+        lifecycle::decode_into(self, input, output)
     }
 
     /// Declare the input over and return the last of the output. Calling it
@@ -1041,111 +1215,80 @@ impl ZlibStream {
     /// Returns [`crate::Error`] if the input ended early or was invalid, or
     /// for an earlier error.
     pub fn finish(&mut self) -> Result<Vec<u8>> {
-        if let Some(answer) = self.life.before_finish() {
-            return answer;
-        }
-        let result = self.finish_inner();
-        self.life.record(result, true)
+        lifecycle::finish(self)
+    }
+}
+
+impl Stream for ZlibStream {
+    const FORMAT: &'static str = "zlib";
+
+    fn life(&mut self) -> &mut Lifecycle {
+        &mut self.life
     }
 
-    /// Supply more compressed bytes and return whatever they decoded to.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Error`] for a bad header, an unsupported
-    /// compression method, or any DEFLATE error.
-    fn push_inner(&mut self, mut data: &[u8]) -> Result<Vec<u8>> {
+    fn held(&self) -> &[u8] {
+        self.inflater.waiting()
+    }
+
+    fn release(&mut self, count: usize) {
+        self.inflater.take(count);
+    }
+
+    fn advance(&mut self, input: &[u8], want: usize) -> Result<(usize, Stage)> {
+        let mut used = 0;
         // The two-byte header must be complete before anything else happens,
         // and it may itself be split across feeds.
         while self.header.len() < 2 {
-            let Some((&byte, rest)) = data.split_first() else {
-                return Ok(Vec::new());
+            let Some(&byte) = input.get(used) else {
+                return Ok((used, Stage::Hungry));
             };
+            used += 1;
             self.header.push(byte);
-            data = rest;
             if self.header.len() == 2 {
                 validate_zlib_header(&self.header)?;
             }
         }
-
-        if self.inflater.is_finished() {
-            self.collect_trailer(data);
-            return Ok(Vec::new());
-        }
-
-        self.inflater.feed(data);
-        let mut out = Vec::new();
-        self.inflater.decode_into(&mut out)?;
-        self.adler.update(&out);
-
-        // Anything the deflate stream did not consume is the trailer. Taking
-        // it from the reader rather than slicing `data` keeps this correct
-        // when the trailer straddles two feeds.
-        if self.inflater.is_finished() {
-            let leftover = self.inflater.drain_unconsumed_input();
-            self.collect_trailer(&leftover);
-        }
-        Ok(out)
-    }
-
-    /// Keep up to four trailing bytes, which carry the Adler-32.
-    fn collect_trailer(&mut self, data: &[u8]) {
-        for &byte in data {
-            if self.trailer.len() < 4 {
-                self.trailer.push(byte);
+        if !self.inflater.is_finished() {
+            let result = self
+                .inflater
+                .advance(input.get(used..).unwrap_or(&[]), want);
+            // Nothing was held before, so what is now is new.
+            self.adler.update(self.inflater.waiting());
+            let (body, stage) = result?;
+            used += body;
+            if stage != Stage::Ended {
+                return Ok((used, stage));
             }
         }
-    }
-
-    /// Declare the input over and verify the checksum.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Error`] if the stream ended mid-symbol, if
-    /// the trailer is missing, or if the Adler-32 does not match.
-    fn finish_inner(&mut self) -> Result<Vec<u8>> {
-        if self.ended {
-            return Ok(Vec::new());
+        // What the deflate stream did not use begins with the trailer.
+        while self.trailer.len() < 4 {
+            let Some(&byte) = input.get(used) else {
+                return Ok((used, Stage::Hungry));
+            };
+            used += 1;
+            self.trailer.push(byte);
+            if self.trailer.len() == 4 {
+                check_adler(&self.trailer, self.adler)?;
+            }
         }
-        self.ended = true;
-        if self.header.len() < 2 {
-            return Err(Error::truncated(
+        if self.exact && used < input.len() {
+            return Err(Error::malformed(
                 "zlib",
-                "stream is shorter than its 2-byte header",
+                "input continues after the end of the stream",
             ));
         }
-        self.inflater.end_of_input();
-        let mut out = Vec::new();
-        self.inflater.decode_into(&mut out)?;
-        self.adler.update(&out);
+        Ok((used, Stage::Ended))
+    }
+
+    fn end(&mut self) -> Result<()> {
+        if self.header.len() < 2 {
+            return Err(short_header());
+        }
         if !self.inflater.is_finished() {
             return Err(truncated());
         }
-        let leftover = self.inflater.drain_unconsumed_input();
-        self.collect_trailer(&leftover);
-
-        if self.trailer.len() < 4 {
-            return Err(Error::truncated(
-                "zlib",
-                "stream is missing its Adler-32 trailer",
-            ));
-        }
-        let expected = u32::from_be_bytes([
-            self.trailer.first().copied().unwrap_or(0),
-            self.trailer.get(1).copied().unwrap_or(0),
-            self.trailer.get(2).copied().unwrap_or(0),
-            self.trailer.get(3).copied().unwrap_or(0),
-        ]);
-        let actual = self.adler.finish();
-        if actual != expected {
-            return Err(Error::check(
-                "zlib",
-                format!(
-                    "Adler-32 mismatch: stream declares {expected:#010x}, data is {actual:#010x}"
-                ),
-            ));
-        }
-        Ok(out)
+        // Checked when its last byte came; this is for one that never did.
+        check_adler(&self.trailer, self.adler)
     }
 }
 
@@ -1154,10 +1297,7 @@ fn validate_zlib_header(header: &[u8]) -> Result<()> {
     let (&cmf, &flg) = match (header.first(), header.get(1)) {
         (Some(cmf), Some(flg)) => (cmf, flg),
         _ => {
-            return Err(Error::truncated(
-                "zlib",
-                "stream is shorter than its 2-byte header",
-            ));
+            return Err(short_header());
         }
     };
     if cmf & 0x0F != 8 {
@@ -1187,11 +1327,45 @@ fn validate_zlib_header(header: &[u8]) -> Result<()> {
 /// Returns [`Error`] for a bad header, an unsupported
 /// compression method, a checksum mismatch, or any DEFLATE error.
 pub fn zlib_decompress(data: &[u8], limit: usize) -> Result<Vec<u8>> {
-    let mut stream = ZlibStream::new(limit);
-    let mut out = stream.push(data)?;
-    out.extend_from_slice(&stream.finish()?);
+    let Some((header, body)) = data.split_at_checked(2) else {
+        return Err(short_header());
+    };
+    validate_zlib_header(header)?;
+    let mut inflater = Inflater::new(limit);
+    inflater.feed(body);
+    inflater.end_of_input();
+    let mut adler = Adler32::new();
+    let out = inflater.decode_whole(|piece| adler.update(piece))?;
+    if !inflater.is_finished() {
+        return Err(truncated());
+    }
+    let end = body.len() - inflater.reader.unconsumed_len();
+    check_adler(body.get(end..).unwrap_or(&[]), adler)?;
     Ok(out)
 }
+
+fn short_header() -> Error {
+    Error::truncated("zlib", "stream is shorter than its 2-byte header")
+}
+
+/// Compare the Adler-32 in the first four bytes of `trailer` with the data's.
+fn check_adler(trailer: &[u8], adler: Adler32) -> Result<()> {
+    let Some(&declared) = trailer.first_chunk::<4>() else {
+        return Err(Error::truncated(
+            "zlib",
+            "stream is missing its Adler-32 trailer",
+        ));
+    };
+    let (expected, actual) = (u32::from_be_bytes(declared), adler.finish());
+    if actual != expected {
+        return Err(Error::check(
+            "zlib",
+            format!("Adler-32 mismatch: stream declares {expected:#010x}, data is {actual:#010x}"),
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 #[allow(
     clippy::unwrap_used,
@@ -1201,9 +1375,10 @@ pub fn zlib_decompress(data: &[u8], limit: usize) -> Result<Vec<u8>> {
     reason = "tests operate on known-good values and assert shapes directly"
 )]
 mod tests {
-    use alloc::string::ToString;
+    use alloc::{string::ToString, vec};
 
     use super::*;
+    use crate::bits::COMPACT_AT;
 
     /// A stored-block DEFLATE stream wrapping `payload`.
     fn stored_stream(payload: &[u8]) -> Vec<u8> {
@@ -1348,12 +1523,14 @@ mod tests {
 
     #[test]
     fn over_subscribed_huffman_tables_are_rejected() {
+        let mut cells = [UNUSED; DISTANCE_CELLS];
+        let mut try_build = |lengths: &[u8]| build(lengths, 9, &mut cells, |_, length| length);
         // Three one-bit codes cannot form a prefix code.
-        assert!(Huffman::new(&[1, 1, 1]).is_err());
+        assert!(try_build(&[1, 1, 1]).is_err());
         // Two one-bit codes can.
-        assert!(Huffman::new(&[1, 1]).is_ok());
+        assert!(try_build(&[1, 1]).is_ok());
         // A length beyond 15 bits is out of spec.
-        assert!(Huffman::new(&[16]).is_err());
+        assert!(try_build(&[16]).is_err());
     }
 
     #[test]
@@ -1408,19 +1585,139 @@ mod tests {
         out
     }
 
+    /// Every symbol of the code `lengths`, encoded and looked up in a table
+    /// with `root` index bits, gives itself back and its code's length.
+    fn assert_every_symbol_decodes<const N: usize>(lengths: &[u8], root: u32) {
+        let mut cells = [UNUSED; N];
+        build(lengths, root, &mut cells, |symbol, length| {
+            (symbol as u32) << 16 | length
+        })
+        .unwrap();
+        for (symbol, &length) in lengths.iter().enumerate().filter(|&(_, &l)| l > 0) {
+            let mut code = encode_canonical(lengths, &[symbol]);
+            code.resize(8, 0);
+            // Whatever follows the code must not matter.
+            let bits = u64::from_le_bytes(code.try_into().unwrap());
+            for after in [0, u64::MAX] {
+                let cell = follow(&cells, root, bits | after << length);
+                assert_eq!(cell >> 16, symbol as u32, "{lengths:?}");
+                assert_eq!(used(cell), u32::from(length), "{lengths:?}");
+            }
+        }
+    }
+
     #[test]
-    fn codes_of_every_length_decode_through_table_and_walk() {
+    fn codes_of_every_length_decode_through_table_and_subtable() {
         // Lengths 1..=15 plus a second 15: a complete code whose short codes
-        // hit the lookup table and whose long ones fall back to the walk.
+        // sit in the root table and whose long ones need subtables.
         let mut lengths: Vec<u8> = (1..=15).collect();
         lengths.push(15);
-        let table = Huffman::new(&lengths).unwrap();
-        let symbols: Vec<usize> = (0..lengths.len()).chain((0..lengths.len()).rev()).collect();
-        let mut reader = BitReader::default();
-        reader.feed(&encode_canonical(&lengths, &symbols));
-        reader.end();
-        for &expected in &symbols {
-            assert_eq!(usize::from(table.decode(&mut reader).unwrap()), expected);
+        assert_every_symbol_decodes::<LITERAL_CELLS>(&lengths, LITERAL_BITS);
+        assert_every_symbol_decodes::<DISTANCE_CELLS>(&lengths, DISTANCE_BITS);
+    }
+
+    #[test]
+    fn every_shape_of_code_fits_its_table() {
+        // Random codes, complete and not, of both alphabets' full sizes:
+        // split a random code in two until there are enough, so long codes
+        // spread over as many subtables as they can.
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut random = move |below: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 33) as usize % below
+        };
+        for round in 0..400 {
+            for symbols in [30, 288] {
+                let mut lengths = vec![1_u8, 1];
+                // Sometimes start from many codes just past the root.
+                let floor = [0, 9, 10, 11, 12][round % 5];
+                while lengths.len() < symbols {
+                    let at = random(lengths.len());
+                    let short = lengths.iter().position(|&l| l < floor);
+                    let at = if floor > 0 && random(8) > 0 {
+                        short.unwrap_or(at)
+                    } else {
+                        at
+                    };
+                    if lengths[at] < 15 {
+                        lengths[at] += 1;
+                        let split = lengths[at];
+                        lengths.push(split);
+                    }
+                }
+                if round % 3 == 0 {
+                    // Incomplete: some codes are nobody's.
+                    for _ in 0..symbols / 4 {
+                        let at = random(symbols);
+                        lengths[at] = 0;
+                    }
+                }
+                if symbols == 30 {
+                    assert_every_symbol_decodes::<DISTANCE_CELLS>(&lengths, DISTANCE_BITS);
+                } else {
+                    assert_every_symbol_decodes::<LITERAL_CELLS>(&lengths, LITERAL_BITS);
+                }
+            }
+        }
+    }
+
+    /// The fast path and the careful one are two implementations of the
+    /// same thing: one byte of input at a time only the careful one runs.
+    /// More input cannot mend these, so they are not merely cut short, and a
+    /// streaming decoder need not wait for more to say so.
+    #[test]
+    fn what_is_wrong_already_is_not_reported_as_truncated() {
+        let cases: [(&str, &[u8]); 3] = [
+            // Fixed codes: 11000110 is symbol 286, and is all there.
+            ("a length symbol that never occurs", &[0x1B, 0x13]),
+            // Symbol 257, then five ones: distance symbol 31.
+            ("a distance symbol that never occurs", &[0x03, 0xF2, 0x01]),
+            ("no code length codes", &[0x2D, 0x00, 0x00, 0x00]),
+        ];
+        for (what, stream) in cases {
+            let error = inflate_to(stream, 100).unwrap_err();
+            assert_eq!(error.kind(), crate::ErrorKind::Malformed, "{what}: {error}");
+            let mut inflater = Inflater::new(100);
+            inflater.feed(stream);
+            assert!(inflater.decode().is_err(), "{what} was waited on");
+        }
+        // One bit less of the first, and it might be another symbol.
+        let error = inflate_to(&[0x1B], 100).unwrap_err();
+        assert_eq!(error.kind(), crate::ErrorKind::Truncated);
+    }
+
+    #[test]
+    fn the_fast_path_and_the_careful_one_agree_on_damaged_streams() {
+        let mut data: Vec<u8> = b"pack my box with five dozen liquor jugs. ".repeat(60);
+        data.extend((0..3000_u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8));
+        data.extend(vec![9; 2000]);
+        for level in [1, 6] {
+            let packed = deflate_body(&data, level);
+            for at in 0..packed.len().min(1500) {
+                let mut damaged = packed.clone();
+                damaged[at] ^= 1 << (at % 8);
+                let whole = inflate_to(&damaged, 1 << 16);
+                let mut inflater = Inflater::new(1 << 16);
+                let mut run = || {
+                    let mut out = Vec::new();
+                    for byte in &damaged {
+                        inflater.feed(&[*byte]);
+                        inflater.decode()?;
+                        out.extend(inflater.take_output());
+                    }
+                    inflater.end_of_input();
+                    inflater.decode()?;
+                    out.extend(inflater.take_output());
+                    Ok::<_, Error>(out)
+                };
+                match (whole, run()) {
+                    (Ok(a), Ok(b)) => assert!(a == b, "level {level}, byte {at}"),
+                    (Err(a), Err(b)) => assert_eq!(a.kind(), b.kind(), "level {level}, byte {at}"),
+                    (a, b) => panic!("level {level}, byte {at}: {a:?} but {b:?}"),
+                }
+            }
         }
     }
 
@@ -1639,9 +1936,9 @@ mod tests {
         let mut total = 0;
         let mut pauses = 0;
         loop {
-            let paused = inflater.decode_bounded(DRAIN).unwrap();
+            let paused = inflater.decode_bounded(CHUNK).unwrap();
             assert!(
-                inflater.window.len() <= WINDOW + DRAIN + 258,
+                inflater.window.len() <= WINDOW + CHUNK + 258,
                 "holding {}",
                 inflater.window.len()
             );
@@ -1652,7 +1949,7 @@ mod tests {
             }
         }
         assert_eq!(total, data.len());
-        assert!(pauses >= data.len() / DRAIN - 1, "{pauses} pauses");
+        assert!(pauses >= data.len() / CHUNK - 1, "{pauses} pauses");
         assert!(inflater.is_finished());
     }
 }
