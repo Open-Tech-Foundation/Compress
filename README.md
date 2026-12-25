@@ -45,6 +45,17 @@ for chunk in chunks {
 sink.write_all(&decoder.finish()?)?;
 ```
 
+`push` returns all that its input decodes to, which for a bomb is a lot at
+once. `decode_into` instead fills a buffer you give it, says how much input it
+used, and keeps the rest for the next call:
+
+```rust
+let progress = decoder.decode_into(input, &mut buffer)?;
+sink.write_all(&buffer[..progress.produced])?;
+input = &input[progress.consumed..];
+// progress.status: NeedsInput, NeedsOutput or Finished
+```
+
 > [!NOTE]
 > **Pre-1.0.** The API can change between minor versions; see the
 > [changelog](CHANGELOG.md).
@@ -56,7 +67,7 @@ sink.write_all(&decoder.finish()?)?;
 | 🧰 **One API for every format** | `decompress(data, limit)`, a streaming `Decoder`, and `compress`, the same in every module. One crate instead of one per format. |
 | 🔒 **Safe on hostile input** | `#![forbid(unsafe_code)]`; every decoder takes an output limit; malformed or truncated input is an error, never a panic; work is linear in input plus output. Every decoder is fuzzed. What is and is not bounded is in [SECURITY.md](SECURITY.md). |
 | 🦀 **Pure Rust, `no_std`** | Builds without `std`, so it runs in embedded, wasm and kernels. No C toolchain, no system libraries. |
-| 📦 **No dependencies by default** | Everything is written here, except Brotli, which uses Dropbox's pure-Rust crates behind an opt-in feature ([P1](docs/PLAN.md#3-principles)). |
+| 📦 **No dependencies by default** | Everything is written here, except Brotli's encoder, which is Dropbox's pure-Rust one behind an opt-in feature ([P1](docs/PLAN.md#3-principles)). |
 | 🧪 **Checked against references** | Each format is cross-checked, in both directions, against zlib, GNU gzip, libtiff, Ghostscript, Google's brotli, libzstd, libsnappy and liblz4. |
 
 ## Compared with other crates
@@ -68,7 +79,7 @@ The usual way to cover these formats in Rust is one crate each:
 | Deflate, zlib, gzip | Written here | `flate2` | A `std::io` wrapper over `miniz_oxide` (Rust) or zlib (C) |
 | LZW (GIF, TIFF, PDF) | Written here | `weezl` | Pure Rust, LZW only |
 | PackBits, RunLength | Written here | Usually hand-rolled per project | — |
-| Brotli | Dropbox's crates, wrapped | `brotli` (Dropbox) | The same codec, with its own API and allocator traits |
+| Brotli | Decoder written here; encoder Dropbox's, wrapped | `brotli` (Dropbox) | Pure Rust; the same encoder, with its own API and allocator traits |
 | Zstandard | Written here | `zstd` | Bindings to Meta's C libzstd: needs a C toolchain |
 | Snappy | Written here | `snap` | Pure Rust, with `unsafe` |
 | LZ4 | Written here | `lz4_flex`, `lz4` | Pure Rust (safe by default); bindings to the C liblz4 |
@@ -122,8 +133,9 @@ Requires Rust 1.85+. Each format is a Cargo feature:
 | `brotli-encode` | `brotli` (encoding too) | — |
 | `std` | Conveniences only; no format needs it | — |
 
-Brotli is opt-in because it is the one format with dependencies; decoding and
-encoding are separate features because the encoder is much larger to build.
+Brotli is opt-in because its built-in dictionary adds 120 KB to a program.
+Decoding has no dependencies; encoding is a separate feature because it does
+(Dropbox's encoder), and is much larger to build.
 
 ## Formats
 
@@ -151,6 +163,7 @@ Every format module has the same shape:
 | --- | --- |
 | `decompress(data, limit)` | Decode a whole input, refusing to produce more than `limit` bytes |
 | `Decoder::new(limit)`, `push`, `finish` | Decode incrementally with bounded memory; `finish` reports truncation |
+| `decode_into(input, output)` | The same into a buffer you supply, returning a `Progress`: input used, output produced, and what the decoder needs next |
 | `compress(data, …)` | Encode a whole input, at a level where the format has one; gzip, Brotli and Zstandard also have `compress_with` for more settings |
 | `Encoder::new(…)`, `push`, `finish` | Encode incrementally with bounded memory, every format but LZW, PackBits and RunLength; deflate, zlib, gzip and Brotli also `flush` |
 
@@ -182,7 +195,7 @@ The kinds are `Malformed`, `Truncated`, `LimitExceeded`, `CheckMismatch`
 | LZW | libtiff byte for byte; Ghostscript (PDF) and `weezl`, both ways |
 | PackBits | libtiff, both ways |
 | RunLength | Ghostscript, byte for byte |
-| Brotli | Google's test vectors; the `brotli` tool both ways at every quality and window |
+| Brotli | Google's test vectors; the `brotli` tool both ways at every quality and window; Dropbox's decoder on damaged streams; the tables against the RFC's text |
 | Zstandard | libzstd and the `zstd` tool, both ways, at every level; long mode and trained dictionaries, both ways; each flush, as libzstd's streaming decoder receives it; the zstd repository's golden files; RFC 8878 Appendix A |
 | Snappy | libsnappy (C++), both ways, byte for byte against a portable 1.2+ build, and on corrupted streams; `snap`, raw and framed, both ways |
 | LZ4 | liblz4, blocks and frames, both ways, level 1 byte for byte, and on corrupted blocks and frames; the `lz4` tool, both ways, every level and block size; `lz4_flex`, both ways |

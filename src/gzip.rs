@@ -19,7 +19,8 @@ use alloc::{format, vec::Vec};
 use crate::checksum::Crc32;
 pub use crate::deflate::Flush;
 use crate::deflate::{Inflater, Level};
-use crate::{Error, Result};
+use crate::lifecycle::{self, Lifecycle, Stage as Reached, Stream};
+use crate::{Error, Progress, Result};
 
 const ID1: u8 = 0x1F;
 const ID2: u8 = 0x8B;
@@ -39,10 +40,6 @@ const RESERVED: u8 = 0xE0;
 /// streaming decoder buffer without bound. The format sets no limit; no
 /// real file comes near this one.
 pub const MAX_FIELD: usize = 64 * 1024;
-
-/// The first piece of a member's body fed to the inflater, and the most.
-const FIRST_FEED: usize = 64;
-const MAX_FEED: usize = 64 * 1024;
 
 /// OS value 255, "unknown" (§2.3.1).
 pub const OS_UNKNOWN: u8 = 255;
@@ -305,11 +302,11 @@ enum Stage {
 
 /// An incremental gzip decompressor.
 ///
-/// Memory is bounded: the deflate window, the input not yet decoded, and at
+/// Memory is bounded: the deflate window, a symbol's worth of input, and at
 /// most [`MAX_FIELD`] bytes of each header field.
 #[derive(Debug)]
 pub struct Decoder {
-    life: crate::lifecycle::Lifecycle,
+    life: Lifecycle,
     stage: Stage,
     /// Bytes of the current fixed-size item: header, lengths, CRCs, trailer.
     scratch: Vec<u8>,
@@ -324,16 +321,6 @@ pub struct Decoder {
     produced: usize,
     limit: usize,
     members: usize,
-    /// Input not yet consumed, from `position`, plus what the inflater
-    /// holds unconsumed before it. Owned here rather than by the inflater,
-    /// so that when a member ends only that tail needs rewinding, not the
-    /// rest of the input.
-    pending: Vec<u8>,
-    position: usize,
-    /// How much to feed the inflater next: small at the start of a member,
-    /// doubling while it lasts, so a member costs work in proportion to its
-    /// own size however much input follows it.
-    feed: usize,
     /// Whether the current member has begun: between members this is false,
     /// and the input may end there.
     in_member: bool,
@@ -346,10 +333,7 @@ impl Decoder {
     #[must_use]
     pub fn new(limit: usize) -> Self {
         Self {
-            life: crate::lifecycle::Lifecycle::default(),
-            pending: Vec::new(),
-            position: 0,
-            feed: FIRST_FEED,
+            life: Lifecycle::default(),
             stage: Stage::Fixed,
             scratch: Vec::with_capacity(10),
             header: Header::default(),
@@ -401,11 +385,18 @@ impl Decoder {
     /// Returns [`crate::Error`] for malformed input, output beyond the
     /// limit, input after `finish`, or an earlier error.
     pub fn push(&mut self, data: &[u8]) -> Result<Vec<u8>> {
-        if let Some(answer) = self.life.before_push(data, "gzip") {
-            return answer;
-        }
-        let result = self.push_inner(data);
-        self.life.record(result, false)
+        lifecycle::push(self, data)
+    }
+
+    /// Decode from `input` into `output`, stopping when it is full: see
+    /// [`Progress`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::push`], once the output before the error has been handed
+    /// over.
+    pub fn decode_into(&mut self, input: &[u8], output: &mut [u8]) -> Result<Progress> {
+        lifecycle::decode_into(self, input, output)
     }
 
     /// Declare the input over and return the last of the output. Calling it
@@ -416,76 +407,7 @@ impl Decoder {
     /// Returns [`crate::Error`] if the input ended early or was invalid, or
     /// for an earlier error.
     pub fn finish(&mut self) -> Result<Vec<u8>> {
-        if let Some(answer) = self.life.before_finish() {
-            return answer;
-        }
-        let result = self.finish_inner();
-        self.life.record(result, true)
-    }
-
-    /// Supply more compressed bytes and return whatever they decoded to.
-    ///
-    /// # Errors
-    ///
-    /// As [`decompress`], except that truncation is reported by
-    /// [`Decoder::finish`].
-    fn push_inner(&mut self, data: &[u8]) -> Result<Vec<u8>> {
-        self.pending.extend_from_slice(data);
-        let mut out = Vec::new();
-        self.run(&mut out, false)?;
-        Ok(out)
-    }
-
-    /// Declare the input over.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Error`] if no member was found or the last one is truncated.
-    fn finish_inner(&mut self) -> Result<Vec<u8>> {
-        let mut out = Vec::new();
-        self.run(&mut out, true)?;
-        if self.in_member {
-            return Err(Error::truncated("gzip", "the last member is truncated"));
-        }
-        if self.members == 0 {
-            return Err(Error::truncated("gzip", "the input holds no gzip member"));
-        }
-        Ok(out)
-    }
-
-    /// Consume as much pending input as possible; with `ending`, the input
-    /// is complete, so a member body may be finished off.
-    fn run(&mut self, out: &mut Vec<u8>, ending: bool) -> Result<()> {
-        loop {
-            if let Stage::Body = self.stage {
-                if !self.body(out, ending)? {
-                    break;
-                }
-                continue;
-            }
-            let Some(&byte) = self.pending.get(self.position) else {
-                break;
-            };
-            if self.exact && self.members > 0 && !self.in_member {
-                return Err(Error::malformed(
-                    "gzip",
-                    "input continues after the end of the member",
-                ));
-            }
-            self.position += 1;
-            self.in_member = true;
-            self.header_byte(byte)?;
-        }
-        // Keep what the inflater holds unconsumed: when its stream ends, that
-        // is handed back and the position rewinds over it.
-        let keep = self
-            .inflater
-            .as_ref()
-            .map_or(0, Inflater::unconsumed_input)
-            .min(self.position);
-        self.pending.drain(..self.position - keep);
-        self.position = keep;
-        Ok(())
+        lifecycle::finish(self)
     }
 
     /// Take one byte of a header or trailer.
@@ -677,56 +599,81 @@ impl Decoder {
         self.header_crc = Crc32::new();
     }
 
-    /// Count `bytes` of this member's output toward the trailer and limit.
-    fn account(&mut self, bytes: &[u8]) {
-        self.crc.update(bytes);
-        self.member_size = self.member_size.wrapping_add(bytes.len() as u32);
-        self.produced += bytes.len();
+    /// Decode more of the member's deflate stream from `input`.
+    fn body(&mut self, input: &[u8], want: usize) -> Result<(usize, Reached)> {
+        let Some(inflater) = &mut self.inflater else {
+            return Ok((0, Reached::Ended));
+        };
+        let result = inflater.advance(input, want);
+        // Nothing was held before, so what is now is new.
+        let new = inflater.waiting();
+        self.crc.update(new);
+        self.member_size = self.member_size.wrapping_add(new.len() as u32);
+        self.produced += new.len();
+        result
+    }
+}
+
+impl Stream for Decoder {
+    const FORMAT: &'static str = "gzip";
+
+    fn life(&mut self) -> &mut Lifecycle {
+        &mut self.life
     }
 
-    /// Advance the deflate stream by one piece of input. Returns whether
-    /// there may be more to do now.
-    fn body(&mut self, out: &mut Vec<u8>, ending: bool) -> Result<bool> {
-        let Some(inflater) = &mut self.inflater else {
-            return Ok(false);
-        };
-        let available = self.pending.len() - self.position;
-        if available > 0 {
-            let take = available.min(self.feed);
-            inflater.feed(
-                self.pending
-                    .get(self.position..self.position + take)
-                    .unwrap_or(&[]),
-            );
-            self.position += take;
-            self.feed = (self.feed * 2).min(MAX_FEED);
-        } else if ending {
-            inflater.end_of_input();
+    fn held(&self) -> &[u8] {
+        self.inflater.as_ref().map_or(&[], Inflater::waiting)
+    }
+
+    fn release(&mut self, count: usize) {
+        if let Some(inflater) = &mut self.inflater {
+            inflater.take(count);
         }
-        let start = out.len();
-        inflater.decode_into(out)?;
-        let finished = inflater.is_finished();
-        // The stream's end leaves the rest of the last piece unconsumed: it
-        // is the trailer and what follows, still in `pending`, so rewind.
-        let unused = if finished {
-            inflater.drain_unconsumed_input().len()
-        } else {
-            0
-        };
-        self.account(out.get(start..).unwrap_or(&[]));
-        if finished {
-            self.position = self.position.checked_sub(unused).ok_or_else(|| {
-                Error::malformed(
+    }
+
+    fn advance(&mut self, input: &[u8], want: usize) -> Result<(usize, Reached)> {
+        let mut used = 0;
+        loop {
+            if let Stage::Body = self.stage {
+                let (body, reached) = self.body(input.get(used..).unwrap_or(&[]), want)?;
+                used += body;
+                if reached != Reached::Ended {
+                    return Ok((used, reached));
+                }
+                self.stage = Stage::Trailer;
+                if !self.held().is_empty() {
+                    return Ok((used, Reached::Working));
+                }
+            }
+            let over = self.exact && self.members > 0 && !self.in_member;
+            let Some(&byte) = input.get(used) else {
+                let reached = if over {
+                    Reached::Ended
+                } else {
+                    Reached::Hungry
+                };
+                return Ok((used, reached));
+            };
+            if over {
+                return Err(Error::malformed(
                     "gzip",
-                    "internal: the deflate stream returned more input than it was given",
-                )
-            })?;
-            self.inflater = None;
-            self.stage = Stage::Trailer;
-            self.feed = FIRST_FEED;
-            return Ok(true);
+                    "input continues after the end of the member",
+                ));
+            }
+            used += 1;
+            self.in_member = true;
+            self.header_byte(byte)?;
         }
-        Ok(available > 0)
+    }
+
+    fn end(&mut self) -> Result<()> {
+        if self.in_member {
+            return Err(Error::truncated("gzip", "the last member is truncated"));
+        }
+        if self.members == 0 {
+            return Err(Error::truncated("gzip", "the input holds no gzip member"));
+        }
+        Ok(())
     }
 }
 
@@ -971,11 +918,9 @@ mod tests {
             let mut total = 0;
             for piece in packed.chunks(chunk) {
                 total += decoder.push(piece).unwrap().len();
-                assert!(
-                    decoder.pending.len() <= MAX_FEED,
-                    "{} pending with {chunk}-byte pushes",
-                    decoder.pending.len()
-                );
+                // A symbol, or a block's code lengths, waiting for the rest.
+                let held = decoder.inflater.as_ref().map_or(0, Inflater::unread);
+                assert!(held < 400, "{held} bytes held with {chunk}-byte pushes");
             }
             total += decoder.finish().unwrap().len();
             assert_eq!(total, 2 * data.len());

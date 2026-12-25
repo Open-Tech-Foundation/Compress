@@ -45,225 +45,15 @@
 
 use alloc::{boxed::Box, format, vec::Vec};
 
-use crate::{Error, Result};
-
+use crate::bits::{BitReader, Halt, Pieces, Step};
 use crate::checksum::Adler32;
 use crate::copies::{SLACK, copy_wide};
+use crate::lifecycle::{self, CHUNK, Lifecycle, Stage, Stream};
+use crate::{Error, Progress, Result};
 
 /// The largest back-reference distance DEFLATE permits, and therefore the
 /// amount of already-emitted output that must stay reachable.
 const WINDOW: usize = 32 * 1024;
-
-/// The streaming decoders drain the inflater's output every this many bytes.
-pub(crate) const DRAIN: usize = 64 * 1024;
-
-/// How much consumed input [`BitReader::compact`] lets accumulate before
-/// dropping it.
-const COMPACT_AT: usize = 64 * 1024;
-
-/// Why a decode step stopped early.
-///
-/// `NeedInput` is not an error: it means the step was rewound and should be
-/// retried once more bytes arrive. Keeping it distinct from a real failure is
-/// what makes "the stream is truncated" and "the stream is not finished yet"
-/// different answers rather than the same one.
-#[derive(Debug)]
-enum Halt {
-    /// The input ran out mid-item; the reader has been rewound.
-    NeedInput,
-    /// The stream is invalid and no amount of further input will help.
-    Fatal(Error),
-}
-
-impl From<Error> for Halt {
-    fn from(error: Error) -> Self {
-        Self::Fatal(error)
-    }
-}
-
-/// The result of a step that may pause for more input.
-type Step<T> = core::result::Result<T, Halt>;
-
-/// Reads bits least-significant-first, as DEFLATE specifies.
-///
-/// Owns its input so that more can be appended mid-stream. Consumed bytes are
-/// dropped by [`BitReader::compact`], which is what keeps a long stream from
-/// accumulating in memory.
-#[derive(Debug, Default)]
-struct BitReader {
-    data: Vec<u8>,
-    /// Index of the next byte to load.
-    position: usize,
-    /// Bits not yet consumed, right-aligned.
-    bits: u64,
-    /// How many bits in `bits` are valid.
-    count: u32,
-    /// Whether the caller has promised there is no more input.
-    ended: bool,
-}
-
-/// A saved reader position, so a step that runs out of input can be rewound.
-#[derive(Debug, Clone, Copy)]
-struct Checkpoint {
-    position: usize,
-    bits: u64,
-    count: u32,
-}
-
-impl BitReader {
-    /// Append more input.
-    fn feed(&mut self, more: &[u8]) {
-        self.data.extend_from_slice(more);
-    }
-
-    /// Declare that no further input will arrive.
-    const fn end(&mut self) {
-        self.ended = true;
-    }
-
-    fn checkpoint(&self) -> Checkpoint {
-        Checkpoint {
-            position: self.position,
-            bits: self.bits,
-            count: self.count,
-        }
-    }
-
-    fn restore(&mut self, at: Checkpoint) {
-        self.position = at.position;
-        self.bits = at.bits;
-        self.count = at.count;
-    }
-
-    /// Drop input that has been consumed and can never be rewound to.
-    ///
-    /// Safe only at a checkpoint boundary, which is where the caller calls it.
-    /// Dropping shifts every unread byte down, so it waits until the consumed
-    /// prefix is both large and at least half the buffer: done after every
-    /// symbol, that shift made decoding quadratic in the input size.
-    fn compact(&mut self) {
-        if self.position >= COMPACT_AT && self.position * 2 >= self.data.len() {
-            self.data.drain(..self.position);
-            self.position = 0;
-        }
-    }
-
-    /// How many whole bytes [`BitReader::drain_unconsumed`] would return.
-    #[cfg_attr(not(feature = "gzip"), allow(dead_code, reason = "used by gzip"))]
-    fn unconsumed_len(&self) -> usize {
-        self.data.len().saturating_sub(self.position) + (self.count / 8) as usize
-    }
-
-    /// Take back every unconsumed byte, including whole bytes that were
-    /// pulled into the bit buffer but never used.
-    ///
-    /// Whole bytes in `bits` are real input; a partial byte is the padding
-    /// that ends a DEFLATE stream. Forgetting the former is how a trailer
-    /// comes to look one byte short.
-    fn drain_unconsumed(&mut self) -> Vec<u8> {
-        // Realign first. Mid-byte, `bits` holds the tail of a partially read
-        // byte in its low positions, so popping eight bits from the low end
-        // would yield a byte straddling two real ones. That padding is exactly
-        // what ends a DEFLATE stream, so discarding it is also correct.
-        self.align();
-        let mut out = Vec::new();
-        while self.count >= 8 {
-            out.push((self.bits & 0xFF) as u8);
-            self.bits >>= 8;
-            self.count -= 8;
-        }
-        if let Some(rest) = self.data.get(self.position..) {
-            out.extend_from_slice(rest);
-        }
-        self.position = self.data.len();
-        out
-    }
-
-    /// Ensure at least `want` bits are buffered, if the input has them.
-    fn fill(&mut self, want: u32) {
-        while self.count < want {
-            let Some(&byte) = self.data.get(self.position) else {
-                break;
-            };
-            self.bits |= u64::from(byte) << self.count;
-            self.position += 1;
-            self.count += 8;
-        }
-    }
-
-    /// How many input bytes are not yet in the bit buffer.
-    fn available(&self) -> usize {
-        self.data.len().saturating_sub(self.position)
-    }
-
-    /// Report a shortage as either "wait" or "the stream is truncated".
-    fn short(&self) -> Halt {
-        if self.ended {
-            Halt::Fatal(truncated())
-        } else {
-            Halt::NeedInput
-        }
-    }
-
-    /// Consume `n` bits (`n <= 32`).
-    fn take(&mut self, n: u32) -> Step<u32> {
-        if n == 0 {
-            return Ok(0);
-        }
-        self.fill(n);
-        if self.count < n {
-            return Err(self.short());
-        }
-        // `n <= 32`, so the mask fits and the cast cannot lose bits.
-        let mask = (1_u64 << n) - 1;
-        let value = (self.bits & mask) as u32;
-        self.bits >>= n;
-        self.count -= n;
-        Ok(value)
-    }
-
-    /// Drop `n` buffered bits.
-    fn skip(&mut self, n: u32) -> Step<()> {
-        if self.count < n {
-            return Err(self.short());
-        }
-        self.bits >>= n;
-        self.count -= n;
-        Ok(())
-    }
-
-    /// Discard buffered bits back to a byte boundary.
-    fn align(&mut self) {
-        let extra = self.count % 8;
-        self.bits >>= extra;
-        self.count -= extra;
-    }
-
-    /// Fill the front of `out` with whole bytes, as many as there are; the
-    /// reader must be byte-aligned already. Returns how many it took, so a
-    /// stored block can be copied across as many feeds as it takes.
-    fn take_bytes(&mut self, out: &mut [u8]) -> usize {
-        // Buffered bits are consumed first, then raw input in one run.
-        let mut taken = 0;
-        for slot in out.iter_mut() {
-            if self.count < 8 {
-                break;
-            }
-            *slot = (self.bits & 0xFF) as u8;
-            self.bits >>= 8;
-            self.count -= 8;
-            taken += 1;
-        }
-        let rest = self.data.get(self.position..).unwrap_or(&[]);
-        let room = out.get_mut(taken..).unwrap_or(&mut []);
-        let run = room.len().min(rest.len());
-        if let (Some(to), Some(from)) = (room.get_mut(..run), rest.get(..run)) {
-            to.copy_from_slice(from);
-        }
-        self.position += run;
-        taken + run
-    }
-}
 
 /// The error for a stream that ended mid-symbol.
 fn truncated() -> Error {
@@ -628,6 +418,10 @@ pub struct Inflater {
     dynamic: Option<Box<Tables>>,
     /// Pending output at which decoding pauses (see `decode_bounded`).
     yield_at: usize,
+    /// Whether the caller has promised there is no more input.
+    ended: bool,
+    /// How much input [`Inflater::advance`] feeds the reader at a time.
+    pieces: Pieces,
     /// Retained history plus not-yet-drained output, up to `filled`; what is
     /// beyond is zeroed room for more, so that decoding writes to a slice.
     window: Vec<u8>,
@@ -649,6 +443,8 @@ impl Inflater {
             fixed: None,
             dynamic: None,
             yield_at: usize::MAX,
+            ended: false,
+            pieces: Pieces::new(),
             window: Vec::new(),
             filled: 0,
             pending: 0,
@@ -664,7 +460,7 @@ impl Inflater {
 
     /// Declare that no further compressed bytes will arrive.
     pub const fn end_of_input(&mut self) {
-        self.reader.end();
+        self.ended = true;
     }
 
     /// Whether the final block has been decoded.
@@ -688,16 +484,10 @@ impl Inflater {
         self.filled
     }
 
-    /// Take back compressed bytes that were fed in but are not part of the
-    /// DEFLATE stream — for zlib, that is the Adler-32 trailer.
-    /// How many fed bytes have not been consumed yet: once the stream ends,
-    /// exactly what [`Inflater::drain_unconsumed_input`] returns.
-    pub(crate) fn unconsumed_input(&self) -> usize {
+    /// How much input is held unread.
+    #[cfg(all(test, feature = "gzip"))]
+    pub(crate) fn unread(&self) -> usize {
         self.reader.unconsumed_len()
-    }
-
-    pub(crate) fn drain_unconsumed_input(&mut self) -> Vec<u8> {
-        self.reader.drain_unconsumed()
     }
 
     /// Take everything decoded since the last call.
@@ -710,23 +500,53 @@ impl Inflater {
         // until they fall out of the window. Moving them out is how a
         // long-range reference comes to point at nothing.
         let out = self.waiting().to_vec();
-        self.taken();
+        self.pending = self.filled;
+        self.slide();
         out
     }
 
     /// The output decoded since it was last taken.
-    fn waiting(&self) -> &[u8] {
+    pub(crate) fn waiting(&self) -> &[u8] {
         self.window.get(self.pending..self.filled).unwrap_or(&[])
     }
 
-    /// Mark all output taken, keeping only the history still in reach.
-    fn taken(&mut self) {
-        if self.filled > WINDOW {
-            self.window
-                .copy_within(self.filled - WINDOW..self.filled, 0);
-            self.filled = WINDOW;
+    /// Mark the first `count` bytes of [`Inflater::waiting`] taken.
+    ///
+    /// Moving the window down costs a copy of all of it, so that waits until
+    /// as much again has been taken: many small takes cost no more in all
+    /// than a few large ones.
+    pub(crate) fn take(&mut self, count: usize) {
+        self.pending = self.filled.min(self.pending + count);
+        if self.pending >= 2 * WINDOW {
+            self.slide();
         }
-        self.pending = self.filled;
+    }
+
+    /// Drop what is out of reach of any back-reference to come.
+    fn slide(&mut self) {
+        let drop = self.pending.saturating_sub(WINDOW);
+        if drop > 0 {
+            self.window.copy_within(drop..self.filled, 0);
+            self.filled -= drop;
+            self.pending -= drop;
+        }
+    }
+
+    /// Decode from `input` as [`Stream::advance`] does. What it has used at
+    /// the end of the stream is exactly the stream.
+    pub(crate) fn advance(&mut self, input: &[u8], want: usize) -> Result<(usize, Stage)> {
+        let mut used = 0;
+        loop {
+            let paused = self.decode_bounded(want)?;
+            if paused || self.is_finished() {
+                used = self.pieces.settle(&mut self.reader, used);
+                let stage = if paused { Stage::Working } else { Stage::Ended };
+                return Ok((used, stage));
+            }
+            if !self.pieces.feed(&mut self.reader, input, &mut used) {
+                return Ok((used, Stage::Hungry));
+            }
+        }
     }
 
     /// Decode as far as the buffered input allows.
@@ -740,25 +560,11 @@ impl Inflater {
         self.decode_bounded(usize::MAX).map(|_| ())
     }
 
-    /// Decode everything the buffered input allows into `out`, draining every
-    /// [`DRAIN`] bytes, so the inflater holds no more than its window and one
-    /// drain's worth however far the input expands.
-    pub(crate) fn decode_into(&mut self, out: &mut Vec<u8>) -> Result<()> {
-        loop {
-            let paused = self.decode_bounded(DRAIN)?;
-            out.extend_from_slice(self.waiting());
-            self.taken();
-            if !paused {
-                return Ok(());
-            }
-        }
-    }
-
     /// Decode everything into one buffer and return it, handing each piece
     /// to `seen` while it is still in the cache. For a whole stream at once:
     /// the output is decoded in place rather than copied out of a window.
     fn decode_whole(&mut self, mut seen: impl FnMut(&[u8])) -> Result<Vec<u8>> {
-        while self.decode_bounded(DRAIN)? {
+        while self.decode_bounded(CHUNK)? {
             seen(self.waiting());
             self.pending = self.filled;
         }
@@ -791,6 +597,7 @@ impl Inflater {
                     // Only past a completed step is consumed input unreachable.
                     self.reader.compact();
                 }
+                Err(Halt::NeedInput) if self.ended => return Err(truncated()),
                 Err(Halt::NeedInput) => {
                     self.reader.restore(at);
                     return Ok(false);
@@ -867,7 +674,7 @@ impl Inflater {
                 self.filled += taken;
                 self.produced += taken;
                 if taken == 0 {
-                    return Err(self.reader.short());
+                    return Err(Halt::NeedInput);
                 }
                 self.state = State::Stored {
                     remaining: remaining - taken,
@@ -914,8 +721,10 @@ impl Inflater {
                 let end = self.window.len().min(self.filled.saturating_add(wanted));
                 let before = self.filled;
                 let room = self.window.get_mut(..end).unwrap_or(&mut []);
-                let ended = decode_fast(reader, tables, room, &mut self.filled)?;
+                let ended = decode_fast(reader, tables, room, &mut self.filled);
+                // Counted even on an error: what came before it is output.
                 self.produced += self.filled - before;
+                let ended = ended?;
                 progressed |= self.filled > before;
                 if ended {
                     break;
@@ -987,7 +796,7 @@ const FAST_INPUT: usize = 16;
 /// and what a wide copy writes past it.
 const FAST_ROOM: usize = 6 + MAX_MATCH + SLACK;
 /// How much room to add to the output at a time.
-const GROWTH: usize = DRAIN + MAX_MATCH;
+const GROWTH: usize = CHUNK + MAX_MATCH;
 
 /// Extend `window` to hold at least `need` bytes past `filled`; if it does
 /// not yet, then `want`, up to [`GROWTH`].
@@ -1018,7 +827,9 @@ fn too_far(distance: usize) -> Error {
 
 /// Decode a coded block's symbols from `reader` onto `out` at `filled`,
 /// which also is how far back a match may reach, until the input or the room
-/// gets short. Returns whether the block ended.
+/// gets short. Returns whether the block ended. On an error `filled` is just
+/// past the last good symbol, as the careful path leaves it, but the reader
+/// is of no more use.
 ///
 /// Each round refills the bit buffer to at least 56 bits, then takes either
 /// up to three literal cells (33 bits), or a length and distance (48 bits),
@@ -1067,7 +878,7 @@ fn decode_fast(
 
     let ended = 'block: loop {
         if at > last || next > last_input {
-            break false;
+            break Ok(false);
         }
         refill!();
         let mut cell = literal_at(bits);
@@ -1096,10 +907,10 @@ fn decode_fast(
             }
             if cell & END == END {
                 consume!(cell);
-                break 'block true;
+                break 'block Ok(true);
             }
             if cell & SPECIAL != 0 {
-                return Err(bad_literal());
+                break Err(bad_literal());
             }
         }
         let length = value(cell, bits);
@@ -1112,7 +923,7 @@ fn decode_fast(
         if cell & SPECIAL != 0 {
             cell = tables.distance(bits);
             if cell & SPECIAL != 0 {
-                return Err(bad_distance());
+                break Err(bad_distance());
             }
         }
         let distance = value(cell, bits);
@@ -1122,7 +933,7 @@ fn decode_fast(
         // out-of-bounds read. Comparing against the retained window rather
         // than total output keeps it correct once old output is dropped.
         let Some(from) = at.checked_sub(distance) else {
-            return Err(too_far(distance));
+            break Err(too_far(distance));
         };
         copy_wide(out, from, at, length);
         at += length;
@@ -1133,7 +944,7 @@ fn decode_fast(
     // Past `count` there must be zeros again, for the careful path.
     reader.bits = bits & ((1_u64 << count) - 1);
     *filled = at;
-    Ok(ended)
+    ended
 }
 
 /// Write a cell's literals at `at`, and return how many it has. It always
@@ -1173,7 +984,7 @@ fn decode_symbol(
             _ => used(cell),
         };
         if length > count {
-            return Err(reader.short());
+            return Err(Halt::NeedInput);
         }
         check_limit(produced, 1, limit)?;
         if let Some(slot) = window.get_mut(*filled) {
@@ -1184,7 +995,7 @@ fn decode_symbol(
         return Ok(true);
     }
     if used(cell) > count {
-        return Err(reader.short());
+        return Err(Halt::NeedInput);
     }
     if cell & END == END {
         reader.skip(used(cell))?;
@@ -1197,7 +1008,7 @@ fn decode_symbol(
     let (bits, count) = (bits >> used(cell), count - used(cell));
     let far = tables.distance(bits);
     if used(far) > count {
-        return Err(reader.short());
+        return Err(Halt::NeedInput);
     }
     if far & SPECIAL != 0 {
         return Err(Halt::Fatal(bad_distance()));
@@ -1257,7 +1068,7 @@ fn read_dynamic_tables(reader: &mut BitReader, tables: &mut Tables) -> Step<()> 
         let at = reader.bits as usize & ((1 << LENGTHS_BITS) - 1);
         let cell = cells.get(at).copied().unwrap_or(UNUSED);
         if used(cell) > reader.count {
-            return Err(reader.short());
+            return Err(Halt::NeedInput);
         }
         if cell & SPECIAL != 0 {
             return Err(Halt::Fatal(Error::malformed(
@@ -1336,13 +1147,13 @@ pub fn inflate_to(data: &[u8], limit: usize) -> Result<Vec<u8>> {
 /// verifying it costs nothing extra and does not require retaining the output.
 #[derive(Debug)]
 pub struct ZlibStream {
-    life: crate::lifecycle::Lifecycle,
+    life: Lifecycle,
+    /// The header, as it arrives.
     header: Vec<u8>,
     inflater: Inflater,
     adler: Adler32,
-    /// The trailer, accumulated once the deflate stream is finished.
+    /// The trailer, as it arrives once the deflate stream is finished.
     trailer: Vec<u8>,
-    ended: bool,
     exact: bool,
 }
 
@@ -1352,11 +1163,10 @@ impl ZlibStream {
     pub fn new(limit: usize) -> Self {
         Self {
             header: Vec::with_capacity(2),
-            life: crate::lifecycle::Lifecycle::default(),
+            life: Lifecycle::default(),
             inflater: Inflater::new(limit),
             adler: Adler32::new(),
             trailer: Vec::with_capacity(4),
-            ended: false,
             exact: false,
         }
     }
@@ -1383,11 +1193,18 @@ impl ZlibStream {
     /// Returns [`crate::Error`] for malformed input, output beyond the
     /// limit, input after `finish`, or an earlier error.
     pub fn push(&mut self, data: &[u8]) -> Result<Vec<u8>> {
-        if let Some(answer) = self.life.before_push(data, "zlib") {
-            return answer;
-        }
-        let result = self.push_inner(data);
-        self.life.record(result, false)
+        lifecycle::push(self, data)
+    }
+
+    /// Decode from `input` into `output`, stopping when it is full: see
+    /// [`Progress`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::push`], once the output before the error has been handed
+    /// over.
+    pub fn decode_into(&mut self, input: &[u8], output: &mut [u8]) -> Result<Progress> {
+        lifecycle::decode_into(self, input, output)
     }
 
     /// Declare the input over and return the last of the output. Calling it
@@ -1398,97 +1215,80 @@ impl ZlibStream {
     /// Returns [`crate::Error`] if the input ended early or was invalid, or
     /// for an earlier error.
     pub fn finish(&mut self) -> Result<Vec<u8>> {
-        if let Some(answer) = self.life.before_finish() {
-            return answer;
-        }
-        let result = self.finish_inner();
-        self.life.record(result, true)
+        lifecycle::finish(self)
+    }
+}
+
+impl Stream for ZlibStream {
+    const FORMAT: &'static str = "zlib";
+
+    fn life(&mut self) -> &mut Lifecycle {
+        &mut self.life
     }
 
-    /// Supply more compressed bytes and return whatever they decoded to.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Error`] for a bad header, an unsupported
-    /// compression method, or any DEFLATE error.
-    fn push_inner(&mut self, mut data: &[u8]) -> Result<Vec<u8>> {
+    fn held(&self) -> &[u8] {
+        self.inflater.waiting()
+    }
+
+    fn release(&mut self, count: usize) {
+        self.inflater.take(count);
+    }
+
+    fn advance(&mut self, input: &[u8], want: usize) -> Result<(usize, Stage)> {
+        let mut used = 0;
         // The two-byte header must be complete before anything else happens,
         // and it may itself be split across feeds.
         while self.header.len() < 2 {
-            let Some((&byte, rest)) = data.split_first() else {
-                return Ok(Vec::new());
+            let Some(&byte) = input.get(used) else {
+                return Ok((used, Stage::Hungry));
             };
+            used += 1;
             self.header.push(byte);
-            data = rest;
             if self.header.len() == 2 {
                 validate_zlib_header(&self.header)?;
             }
         }
-
-        if self.inflater.is_finished() {
-            self.collect_trailer(data)?;
-            return Ok(Vec::new());
-        }
-
-        self.inflater.feed(data);
-        let mut out = Vec::new();
-        self.inflater.decode_into(&mut out)?;
-        self.adler.update(&out);
-
-        // Anything the deflate stream did not consume is the trailer. Taking
-        // it from the reader rather than slicing `data` keeps this correct
-        // when the trailer straddles two feeds.
-        if self.inflater.is_finished() {
-            let leftover = self.inflater.drain_unconsumed_input();
-            self.collect_trailer(&leftover)?;
-        }
-        Ok(out)
-    }
-
-    /// Keep up to four trailing bytes, which carry the Adler-32; past them,
-    /// input is ignored, or an error when [`Self::exact`].
-    fn collect_trailer(&mut self, data: &[u8]) -> Result<()> {
-        for &byte in data {
-            if self.trailer.len() < 4 {
-                self.trailer.push(byte);
-            } else if self.exact {
-                return Err(Error::malformed(
-                    "zlib",
-                    "input continues after the end of the stream",
-                ));
-            } else {
-                break;
+        if !self.inflater.is_finished() {
+            let result = self
+                .inflater
+                .advance(input.get(used..).unwrap_or(&[]), want);
+            // Nothing was held before, so what is now is new.
+            self.adler.update(self.inflater.waiting());
+            let (body, stage) = result?;
+            used += body;
+            if stage != Stage::Ended {
+                return Ok((used, stage));
             }
         }
-        Ok(())
+        // What the deflate stream did not use begins with the trailer.
+        while self.trailer.len() < 4 {
+            let Some(&byte) = input.get(used) else {
+                return Ok((used, Stage::Hungry));
+            };
+            used += 1;
+            self.trailer.push(byte);
+            if self.trailer.len() == 4 {
+                check_adler(&self.trailer, self.adler)?;
+            }
+        }
+        if self.exact && used < input.len() {
+            return Err(Error::malformed(
+                "zlib",
+                "input continues after the end of the stream",
+            ));
+        }
+        Ok((used, Stage::Ended))
     }
 
-    /// Declare the input over and verify the checksum.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Error`] if the stream ended mid-symbol, if
-    /// the trailer is missing, or if the Adler-32 does not match.
-    fn finish_inner(&mut self) -> Result<Vec<u8>> {
-        if self.ended {
-            return Ok(Vec::new());
-        }
-        self.ended = true;
+    fn end(&mut self) -> Result<()> {
         if self.header.len() < 2 {
             return Err(short_header());
         }
-        self.inflater.end_of_input();
-        let mut out = Vec::new();
-        self.inflater.decode_into(&mut out)?;
-        self.adler.update(&out);
         if !self.inflater.is_finished() {
             return Err(truncated());
         }
-        let leftover = self.inflater.drain_unconsumed_input();
-        self.collect_trailer(&leftover)?;
-
-        check_adler(&self.trailer, self.adler)?;
-        Ok(out)
+        // Checked when its last byte came; this is for one that never did.
+        check_adler(&self.trailer, self.adler)
     }
 }
 
@@ -1539,7 +1339,7 @@ pub fn zlib_decompress(data: &[u8], limit: usize) -> Result<Vec<u8>> {
     if !inflater.is_finished() {
         return Err(truncated());
     }
-    let end = body.len() - inflater.unconsumed_input();
+    let end = body.len() - inflater.reader.unconsumed_len();
     check_adler(body.get(end..).unwrap_or(&[]), adler)?;
     Ok(out)
 }
@@ -1578,6 +1378,7 @@ mod tests {
     use alloc::{string::ToString, vec};
 
     use super::*;
+    use crate::bits::COMPACT_AT;
 
     /// A stored-block DEFLATE stream wrapping `payload`.
     fn stored_stream(payload: &[u8]) -> Vec<u8> {
@@ -1903,10 +1704,12 @@ mod tests {
                     let mut out = Vec::new();
                     for byte in &damaged {
                         inflater.feed(&[*byte]);
-                        inflater.decode_into(&mut out)?;
+                        inflater.decode()?;
+                        out.extend(inflater.take_output());
                     }
                     inflater.end_of_input();
-                    inflater.decode_into(&mut out)?;
+                    inflater.decode()?;
+                    out.extend(inflater.take_output());
                     Ok::<_, Error>(out)
                 };
                 match (whole, run()) {
@@ -2133,9 +1936,9 @@ mod tests {
         let mut total = 0;
         let mut pauses = 0;
         loop {
-            let paused = inflater.decode_bounded(DRAIN).unwrap();
+            let paused = inflater.decode_bounded(CHUNK).unwrap();
             assert!(
-                inflater.window.len() <= WINDOW + DRAIN + 258,
+                inflater.window.len() <= WINDOW + CHUNK + 258,
                 "holding {}",
                 inflater.window.len()
             );
@@ -2146,7 +1949,7 @@ mod tests {
             }
         }
         assert_eq!(total, data.len());
-        assert!(pauses >= data.len() / DRAIN - 1, "{pauses} pauses");
+        assert!(pauses >= data.len() / CHUNK - 1, "{pauses} pauses");
         assert!(inflater.is_finished());
     }
 }

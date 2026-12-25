@@ -57,8 +57,9 @@ ourselves unless a crate meets *all* of these:
 A crate that qualifies sits behind its format's feature, so a user who does not
 enable that format still compiles no dependencies, and is wrapped in our API,
 output limit, error type, fuzz target and conformance tests like our own code.
-Today only Brotli qualifies: Dropbox's `brotli-decompressor` and `brotli`, ports
-of Google's C implementation. Zstandard's official implementation is C, and the
+Today only Brotli's encoder qualifies: Dropbox's `brotli`, a port of Google's C
+implementation, which brings its own `brotli-decompressor` and `alloc-no-stdlib`.
+Brotli decoding was wrapped too until 0.4, and is now ours. Zstandard's official implementation is C, and the
 pure-Rust ones are community projects, so we write it. Reference tools and
 reference crates are used by the test harness (`tests/`, `conformance/`) only,
 never by the shipped crate.
@@ -117,8 +118,10 @@ against `flate2`; PackBits against libtiff, RunLength byte for byte against
 Ghostscript.
 
 ### C2 — Brotli decode
-RFC 7932, through Dropbox's `brotli-decompressor` (P1), wrapped in our API: the
-output limit, streaming with bounded memory, our `Error`.
+RFC 7932, our own since 0.4 (0.1 to 0.3 wrapped Dropbox's
+`brotli-decompressor`): the output limit, streaming with bounded memory, our
+`Error`. The dictionary, its transformations and the context tables are
+generated from the RFC's text by `scripts/gen-brotli-tables.py`.
 
 **Done when**
 - The reference test vectors decode exactly.
@@ -128,6 +131,9 @@ output limit, streaming with bounded memory, our `Error`.
 - ✅ Done: Google's v1.2.0 test vectors, every quality and window through the
   reference encoder, and the `brotli` tool (in CI). Large-window streams,
   outside RFC 7932, are refused so input cannot demand a 1 GiB window.
+- ✅ Our own decoder (0.4): all of the above; the tables against the RFC's text;
+  and the same answer as Dropbox's decoder, now a test reference only, on the
+  vectors, the corpus, 60,000 damaged streams and in the fuzz target.
 
 ### C3 — Zstandard decode
 RFC 8878: frames, FSE and Huffman tables, sequences, XXH64 checksums,
@@ -255,7 +261,8 @@ archives.
 
 ### C11 — Integration features
 - `std::io::Read` / `Write` adapters behind the `std` feature.
-- Decoding into a buffer the caller supplies.
+- ✅ Decoding into a buffer the caller supplies: `decode_into` on every
+  streaming decoder (0.4).
 - xz / LZMA2 encoding.
 - Brotli and zstd compression with a shared dictionary for HTTP's
   Compression Dictionary Transport (`dcb`, `dcz`).
@@ -283,4 +290,4 @@ archives.
 | Q-01 | MSRV | 1.85, the lowest of its consumers (Pixels) |
 | Q-02 | How long `otf-pixels-compress` stays as a re-export | One Pixels release, then deprecate |
 | ~~Q-03~~ | ~~`no_std` + `alloc` support~~ | **Closed:** yes, from C0 (P7); the consumer does the I/O |
-| ~~Q-04~~ | ~~Embedding the Brotli dictionary~~ | **Closed:** Dropbox's crates carry it (P1) |
+| ~~Q-04~~ | ~~Embedding the Brotli dictionary~~ | **Closed:** we carry it, 120 KB, generated from the RFC (C2) |

@@ -1,10 +1,11 @@
 //! Decode arbitrary bytes as gzip, one-shot and streamed. Nothing panics, the
-//! output bound holds, and streaming agrees with one-shot.
+//! output bound holds, and streaming, with its input and output cut at random,
+//! agrees with one-shot.
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
 use otf_compress::{Level, gzip};
-use otf_compress_fuzz::{made, record};
+use otf_compress_fuzz::{Rng, decode_cut, made, record};
 
 const LIMIT: usize = 1 << 22;
 
@@ -38,17 +39,9 @@ fn check(data: &[u8]) -> bool {
         assert!(out.len() <= LIMIT, "gzip exceeded its own bound");
     }
     let mut decoder = gzip::Decoder::new(LIMIT);
-    let mut streamed = Vec::new();
-    let mut result = Ok(());
-    for chunk in data.chunks(11) {
-        match decoder.push(chunk) {
-            Ok(out) => streamed.extend(out),
-            Err(e) => {
-                result = Err(e);
-                break;
-            }
-        }
-    }
+    let mut rng = Rng::new(data.len() as u64 * 0x9E37_79B9 + 7);
+    let (mut streamed, mut result) =
+        decode_cut(data, &mut rng, LIMIT, |i, o| decoder.decode_into(i, o));
     if result.is_ok() {
         result = decoder.finish().map(|out| streamed.extend(out));
     }

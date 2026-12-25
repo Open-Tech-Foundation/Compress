@@ -1,11 +1,11 @@
 //! Decode arbitrary bytes as Zstandard, one-shot and streamed, with and
 //! without a dictionary. Nothing panics, the output bound holds, and
-//! streaming agrees with one-shot.
+//! streaming, with its input and output cut at random, agrees with one-shot.
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
 use otf_compress::zstd::{self, Decoder, Dictionary, Level, Options};
-use otf_compress_fuzz::{made, record};
+use otf_compress_fuzz::{Rng, decode_cut, made, record};
 
 const LIMIT: usize = 1 << 22;
 
@@ -52,18 +52,9 @@ fn check(mode: u8, data: &[u8]) -> bool {
         Some(d) => Decoder::with_dictionary(d, LIMIT),
         None => Decoder::new(LIMIT),
     };
-    let chunk = usize::from(mode >> 1).max(1);
-    let mut streamed = Vec::new();
-    let mut result = Ok(());
-    for piece in data.chunks(chunk) {
-        match decoder.push(piece) {
-            Ok(out) => streamed.extend(out),
-            Err(e) => {
-                result = Err(e);
-                break;
-            }
-        }
-    }
+    let mut rng = Rng::new(data.len() as u64 * 0x9E37_79B9 + u64::from(mode));
+    let (mut streamed, mut result) =
+        decode_cut(data, &mut rng, LIMIT, |i, o| decoder.decode_into(i, o));
     if result.is_ok() {
         result = decoder.finish().map(|out| streamed.extend(out));
     }

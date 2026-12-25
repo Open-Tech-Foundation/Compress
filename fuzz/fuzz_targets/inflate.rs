@@ -10,7 +10,7 @@
 
 use libfuzzer_sys::fuzz_target;
 use otf_compress::{Level, ZlibStream, inflate_to, zlib, zlib_decompress};
-use otf_compress_fuzz::{made, record};
+use otf_compress_fuzz::{Rng, decode_cut, made, record};
 
 const LIMIT: usize = 1 << 22;
 
@@ -39,19 +39,11 @@ fn check(data: &[u8]) -> bool {
         assert!(out.len() <= LIMIT, "zlib_decompress exceeded its own bound");
     }
 
-    // The same bytes in small pieces must give the same answer.
+    // The same bytes with input and output cut must give the same answer.
     let mut stream = ZlibStream::new(LIMIT);
-    let mut streamed = Vec::new();
-    let mut failed = false;
-    for chunk in data.chunks(13) {
-        match stream.push(chunk) {
-            Ok(out) => streamed.extend(out),
-            Err(_) => {
-                failed = true;
-                break;
-            }
-        }
-    }
+    let mut rng = Rng::new(data.len() as u64 * 0x9E37_79B9 + 7);
+    let (mut streamed, result) = decode_cut(data, &mut rng, LIMIT, |i, o| stream.decode_into(i, o));
+    let mut failed = result.is_err();
     if !failed {
         match stream.finish() {
             Ok(out) => streamed.extend(out),

@@ -1,4 +1,4 @@
-//! Compression in pure Rust, with no dependencies, built for untrusted input.
+//! Compression in pure Rust, with no dependencies by default, built for untrusted input.
 //!
 //! The crate is `no_std` + `alloc` and never does I/O: the caller reads and
 //! writes, and hands over bytes or chunks. The optional `std` feature adds
@@ -7,14 +7,15 @@
 //! # Formats
 //!
 //! Each format is a module and a Cargo feature, all on by default except
-//! Brotli, the one with dependencies (see P1 in the plan), and each
-//! module has the same shape: `decompress(data, limit)`, a streaming
-//! `Decoder` where the format allows one, `compress`, and a streaming
-//! `Encoder` for every format but LZW, PackBits and RunLength.
+//! Brotli, whose built-in dictionary is large and whose encoder is the one
+//! part with dependencies (see P1 in the plan). Each module has the same
+//! shape: `decompress(data, limit)`, a streaming `Decoder` where the format
+//! allows one, `compress`, and a streaming `Encoder` for every format but
+//! LZW, PackBits and RunLength.
 //!
 //! | Feature | Module | Format |
 //! | --- | --- | --- |
-//! | `brotli`, `brotli-encode` *(not default)* | [`brotli`] | Brotli (RFC 7932), via Dropbox's crates |
+//! | `brotli`, `brotli-encode` *(not default)* | [`brotli`] | Brotli (RFC 7932); encoding via Dropbox's crate |
 //! | `deflate` | [`deflate`](mod@deflate), [`zlib`] | Deflate (RFC 1951) and zlib (RFC 1950) |
 //! | `gzip` | [`gzip`] | gzip (RFC 1952), multi-member |
 //! | `lz4` | [`lz4`] | LZ4: blocks, and frames as the `lz4` tool writes |
@@ -62,10 +63,13 @@ extern crate alloc;
 #[cfg(any(feature = "std", test))]
 extern crate std;
 
+#[cfg(any(feature = "brotli", feature = "deflate"))]
+mod bits;
 #[cfg(feature = "brotli")]
 pub mod brotli;
 mod checksum;
 #[cfg(any(
+    feature = "brotli",
     feature = "deflate",
     feature = "lz4",
     feature = "lzw",
@@ -247,6 +251,71 @@ impl fmt::Display for Error {
 }
 
 impl core::error::Error for Error {}
+
+/// What one call to a streaming decoder's `decode_into` did.
+///
+/// Every streaming decoder has that call. It decodes into a buffer of the
+/// caller's, so one call produces no more than the buffer holds, however far
+/// the input expands; the decoder keeps its place for the next call.
+///
+/// ```
+/// # #[cfg(feature = "gzip")]
+/// # fn main() -> Result<(), otf_compress::Error> {
+/// use otf_compress::{Level, Status, gzip};
+///
+/// let packed = gzip::compress(&[b'a'; 100_000], Level::DEFAULT)?;
+/// let mut decoder = gzip::Decoder::new(1 << 20); // refuses more than 1 MiB in all
+/// let mut buffer = [0; 4096];
+/// let mut total = 0;
+/// for mut piece in packed.chunks(50) {
+///     loop {
+///         let step = decoder.decode_into(piece, &mut buffer)?;
+///         piece = &piece[step.consumed..];
+///         total += step.produced; // the first `produced` bytes of `buffer`
+///         if step.status != Status::NeedsOutput {
+///             break;
+///         }
+///     }
+/// }
+/// decoder.finish()?; // an error if the input stopped short
+/// assert_eq!(total, 100_000);
+/// # Ok(())
+/// # }
+/// # #[cfg(not(feature = "gzip"))]
+/// # fn main() {}
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub struct Progress {
+    /// How many bytes of the input were used. The rest are to be passed
+    /// again, at the front of the next call's input.
+    pub consumed: usize,
+    /// How many bytes were written to the front of the output buffer.
+    pub produced: usize,
+    /// What the decoder needs next.
+    pub status: Status,
+}
+
+/// What a streaming decoder needs next, after a call to `decode_into`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Status {
+    /// More input. All of the input was used and everything it decodes to
+    /// has been handed over. If there is no more, call `finish`, which
+    /// checks that the data was complete; it has no output left to return.
+    ///
+    /// The formats that allow several members or frames in a row (gzip,
+    /// Zstandard, LZ4 and Snappy frames) say this after the last one too, as
+    /// another might follow.
+    NeedsInput,
+    /// Another call. There is more to hand over, whether or not there is
+    /// more input: at least another byte of output, or the error that comes
+    /// after what this call produced.
+    NeedsOutput,
+    /// Nothing. The stream is over, and any input from `consumed` on is not
+    /// part of it. Said by the formats that hold one stream: deflate, zlib
+    /// and Brotli, and gzip if `exact`.
+    Finished,
+}
 
 /// The result of a compression operation.
 pub type Result<T> = core::result::Result<T, Error>;

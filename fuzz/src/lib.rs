@@ -7,9 +7,17 @@
 //! few places. Every target reports through [`record`] what share of its
 //! inputs got as far as the codec, and `scripts/fuzz.sh` fails one that is
 //! under a fifth.
+//!
+//! The streaming decoders are driven through [`decode_cut`], which takes the
+//! output a few bytes at a time.
 
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
+
+use otf_compress::{Error, Progress, Status};
+
+#[path = "../../conformance/src/dropbox.rs"]
+pub mod dropbox;
 
 /// The most a recipe expands to: past zstd's 128 KiB block, LZ4's 64 KiB
 /// window and twice deflate's.
@@ -131,4 +139,84 @@ pub fn expand(recipe: &[u8]) -> Vec<u8> {
         }
     }
     plain
+}
+
+/// A small generator for schedules.
+pub struct Rng(u64);
+
+impl Rng {
+    pub fn new(seed: u64) -> Self {
+        Self(seed | 1)
+    }
+
+    pub fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+
+    /// A size to cut by: often none or one, mostly small.
+    fn size(&mut self) -> usize {
+        let any = self.next() >> 8;
+        match self.next() % 8 {
+            0 => 0,
+            1 => 1,
+            2..5 => (any % 16) as usize,
+            5 | 6 => (any % 300) as usize,
+            _ => (any % 5000) as usize,
+        }
+    }
+}
+
+/// Decode all of `data` with a decoder's `decode_into`, cutting the input and
+/// limiting the output of each call at random, and check what it promises of
+/// every call. Returns the output, and the error if it came to one; the
+/// caller still has to finish the decoder.
+pub fn decode_cut(
+    data: &[u8],
+    rng: &mut Rng,
+    limit: usize,
+    mut decode_into: impl FnMut(&[u8], &mut [u8]) -> Result<Progress, Error>,
+) -> (Vec<u8>, Result<(), Error>) {
+    let mut out = Vec::new();
+    let mut buffer = [0; 5000];
+    let mut rest = data;
+    // Output that is long gets larger limits, or a bomb would take minutes.
+    let mut calls = 0;
+    loop {
+        let (piece, after) = rest.split_at(rng.size().min(rest.len()));
+        let last = after.is_empty();
+        let mut piece = piece;
+        loop {
+            calls += 1;
+            let room = if calls > 2000 { 5000 } else { rng.size() };
+            let progress = match decode_into(piece, &mut buffer[..room]) {
+                Ok(progress) => progress,
+                Err(error) => {
+                    let again = decode_into(piece, &mut buffer).unwrap_err();
+                    assert_eq!(again, error, "an error sticks");
+                    return (out, Err(error));
+                }
+            };
+            assert!(progress.consumed <= piece.len() && progress.produced <= room);
+            out.extend_from_slice(&buffer[..progress.produced]);
+            assert!(out.len() <= limit, "output passed the limit");
+            piece = &piece[progress.consumed..];
+            match progress.status {
+                Status::NeedsOutput => {}
+                Status::NeedsInput => {
+                    assert!(piece.is_empty(), "input left while it needs more");
+                    break;
+                }
+                // What follows the end is not the stream's.
+                _ if progress.consumed == 0 => break,
+                _ => {}
+            }
+        }
+        rest = after;
+        if last {
+            return (out, Ok(()));
+        }
+    }
 }

@@ -20,8 +20,8 @@ use alloc::{format, vec::Vec};
 
 use super::{Level, State, compress_bound, decode_block};
 use crate::checksum::Xxh32;
-use crate::lifecycle::Lifecycle;
-use crate::{Error, Result};
+use crate::lifecycle::{self, Lifecycle, Stage, Stream};
+use crate::{Error, Progress, Result};
 
 const FORMAT: &str = "lz4";
 
@@ -179,8 +179,9 @@ struct Frame {
 }
 
 /// An incremental frame decompressor. Between calls it holds at most one
-/// block as stored (4 MiB, or 8 MiB in the legacy format) and 64 KiB of
-/// history; skippable frames are skipped as they arrive.
+/// block as stored (4 MiB, or 8 MiB in the legacy format), what the block
+/// before decoded to, and 64 KiB of history; skippable frames are skipped as
+/// they arrive.
 #[derive(Debug)]
 pub struct Decoder {
     limit: usize,
@@ -193,6 +194,8 @@ pub struct Decoder {
     frame: Option<Frame>,
     /// Recent output, which linked blocks may refer back into.
     window: Vec<u8>,
+    /// Index in `window` of the first byte not yet handed out.
+    emitted: usize,
     frames: usize,
     life: Lifecycle,
 }
@@ -209,6 +212,7 @@ impl Decoder {
             skipping: 0,
             frame: None,
             window: Vec::new(),
+            emitted: 0,
             frames: 0,
             life: Lifecycle::Open,
         }
@@ -220,11 +224,18 @@ impl Decoder {
     ///
     /// As [`decompress`]; and after an error, the same error again.
     pub fn push(&mut self, data: &[u8]) -> Result<Vec<u8>> {
-        if let Some(answer) = self.life.before_push(data, FORMAT) {
-            return answer;
-        }
-        let result = self.decode(data);
-        self.life.record(result, false)
+        lifecycle::push(self, data)
+    }
+
+    /// Decode from `input` into `output`, stopping when it is full: see
+    /// [`Progress`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::push`], once the output before the error has been handed
+    /// over.
+    pub fn decode_into(&mut self, input: &[u8], output: &mut [u8]) -> Result<Progress> {
+        lifecycle::decode_into(self, input, output)
     }
 
     /// End the input: an error if it stops inside a frame, or held none.
@@ -234,20 +245,7 @@ impl Decoder {
     /// Returns [`Error`] if a frame is incomplete or there was no frame, or
     /// after an error.
     pub fn finish(&mut self) -> Result<Vec<u8>> {
-        if let Some(answer) = self.life.before_finish() {
-            return answer;
-        }
-        let at_boundary = self.pending.is_empty()
-            && self.skipping == 0
-            && matches!(self.expect, Expect::Magic | Expect::LegacySize);
-        let result = if !at_boundary {
-            Err(Error::truncated(FORMAT, "the input ends inside a frame"))
-        } else if self.frames == 0 {
-            Err(Error::truncated(FORMAT, "the input holds no frame"))
-        } else {
-            Ok(Vec::new())
-        };
-        self.life.record(result, true)
+        lifecycle::finish(self)
     }
 
     /// How many bytes `expect` needs in `pending` before it can be read.
@@ -270,50 +268,45 @@ impl Decoder {
         }
     }
 
-    fn decode(&mut self, mut data: &[u8]) -> Result<Vec<u8>> {
-        let mut out = Vec::new();
+    /// Gather the next piece from `input` and act on it. Returns how much of
+    /// `input` that took, and whether it was enough.
+    fn piece(&mut self, input: &[u8]) -> Result<(usize, Stage)> {
+        if self.skipping > 0 {
+            let used = self.skipping.min(input.len());
+            self.skipping -= used;
+            let stage = if used > 0 {
+                Stage::Working
+            } else {
+                Stage::Hungry
+            };
+            return Ok((used, stage));
+        }
+        let mut used = 0;
         loop {
-            if self.skipping > 0 {
-                let n = self.skipping.min(data.len());
-                self.skipping -= n;
-                data = data.get(n..).unwrap_or(&[]);
-                if self.skipping > 0 {
-                    break;
-                }
-                continue;
-            }
-            let need = self.needed();
-            if self.pending.len() < need {
-                let n = (need - self.pending.len()).min(data.len());
-                self.pending.extend_from_slice(data.get(..n).unwrap_or(&[]));
-                data = data.get(n..).unwrap_or(&[]);
-                if self.pending.len() < need {
-                    break;
-                }
-                // A descriptor's length is known only from its first byte.
-                if self.expect == Expect::Descriptor && self.needed() > self.pending.len() {
-                    continue;
-                }
-            }
-            let piece = core::mem::take(&mut self.pending);
-            let result = self.step(&piece, &mut out);
-            self.pending = piece;
-            self.pending.clear();
-            result?;
-            if data.is_empty() && self.skipping == 0 && !self.ready() {
+            // A descriptor's length is known only from its first byte.
+            let missing = self.needed().saturating_sub(self.pending.len());
+            if missing == 0 {
                 break;
             }
+            let rest = input.get(used..).unwrap_or(&[]);
+            let piece = rest.get(..missing).unwrap_or(rest);
+            self.pending.extend_from_slice(piece);
+            used += piece.len();
+            if piece.len() < missing {
+                return Ok((used, Stage::Hungry));
+            }
         }
-        Ok(out)
-    }
-
-    /// Whether the next step can run without more input (an empty block).
-    fn ready(&self) -> bool {
-        self.needed() == 0
+        // Out of the way while it is acted on, then back for its allocation.
+        let mut piece = core::mem::take(&mut self.pending);
+        let result = self.step(&piece);
+        piece.clear();
+        self.pending = piece;
+        result?;
+        Ok((used, Stage::Working))
     }
 
     /// Act on one complete piece for what was expected.
-    fn step(&mut self, piece: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    fn step(&mut self, piece: &[u8]) -> Result<()> {
         let word = || match piece.get(..4) {
             Some(&[a, b, c, d]) => u32::from_le_bytes([a, b, c, d]),
             _ => 0,
@@ -325,7 +318,7 @@ impl Decoder {
                     MAGIC => self.expect = Expect::Descriptor,
                     LEGACY_MAGIC => {
                         self.frames += 1;
-                        self.window.clear();
+                        self.forget(0);
                         self.expect = Expect::LegacySize;
                     }
                     _ if magic & 0xFFFF_FFF0 == SKIPPABLE => self.expect = Expect::SkipSize,
@@ -368,7 +361,7 @@ impl Decoder {
                 };
             }
             Expect::Block { size, stored } => {
-                self.block(piece, size, stored, out)?;
+                self.block(piece, size, stored)?;
                 self.expect = Expect::BlockSize;
             }
             Expect::Checksum => {
@@ -380,7 +373,7 @@ impl Decoder {
                 if size == MAGIC || size == LEGACY_MAGIC || size & 0xFFFF_FFF0 == SKIPPABLE {
                     // The legacy frame ended; another frame begins.
                     self.expect = Expect::Magic;
-                    return self.step(piece, out);
+                    return self.step(piece);
                 }
                 let size = size as usize;
                 if size == 0 || size > compress_bound(LEGACY_BLOCK) {
@@ -392,10 +385,12 @@ impl Decoder {
                 self.expect = Expect::LegacyBlock { size };
             }
             Expect::LegacyBlock { .. } => {
-                let start = out.len();
+                // The blocks of a legacy frame do not refer to each other.
+                self.forget(0);
                 let room = self.limit - self.produced;
                 let limit = self.limit;
-                decode_block(piece, out, start, LEGACY_BLOCK.min(room), || {
+                let block = LEGACY_BLOCK.min(room);
+                let result = decode_block(piece, &mut self.window, 0, block, || {
                     if room < LEGACY_BLOCK {
                         Error::limit(
                             FORMAT,
@@ -404,8 +399,13 @@ impl Decoder {
                     } else {
                         Error::malformed(FORMAT, "a legacy block decodes past 8 MiB")
                     }
-                })?;
-                self.produced += out.len() - start;
+                });
+                if result.is_err() {
+                    // What it had written of the block is not output.
+                    self.window.clear();
+                }
+                result?;
+                self.produced += self.window.len();
                 self.expect = Expect::LegacySize;
             }
         }
@@ -487,14 +487,17 @@ impl Decoder {
             produced: 0,
             hash: Xxh32::new(0),
         });
-        self.window.clear();
+        self.forget(0);
         self.frames += 1;
         self.expect = Expect::BlockSize;
         Ok(())
     }
 
     /// Decode one block (`piece` is its data, then its checksum if any).
-    fn block(&mut self, piece: &[u8], size: usize, stored: bool, out: &mut Vec<u8>) -> Result<()> {
+    fn block(&mut self, piece: &[u8], size: usize, stored: bool) -> Result<()> {
+        // Keep only what a linked block can refer to.
+        let independent = self.frame.as_ref().is_none_or(|f| f.independent);
+        self.forget(if independent { 0 } else { WINDOW });
         let Some(frame) = &mut self.frame else {
             return Err(Error::malformed(FORMAT, "a block outside a frame"));
         };
@@ -511,11 +514,7 @@ impl Decoder {
         let room = self.limit - self.produced;
         let limit = self.limit;
         let block_max = frame.block_max;
-        if frame.independent {
-            self.window.clear();
-        }
         let start = self.window.len();
-        let floor = if frame.independent { start } else { 0 };
         if stored {
             if data.len() > room {
                 return Err(Error::limit(
@@ -525,7 +524,7 @@ impl Decoder {
             }
             self.window.extend_from_slice(data);
         } else {
-            decode_block(data, &mut self.window, floor, block_max.min(room), || {
+            let result = decode_block(data, &mut self.window, 0, block_max.min(room), || {
                 if room < block_max {
                     Error::limit(
                         FORMAT,
@@ -534,19 +533,26 @@ impl Decoder {
                 } else {
                     Error::malformed(FORMAT, "a block decodes past the frame's block size")
                 }
-            })?;
+            });
+            if result.is_err() {
+                // What it had written of the block is not output.
+                self.window.truncate(start);
+            }
+            result?;
         }
         let decoded = self.window.get(start..).unwrap_or(&[]);
         frame.hash.update(decoded);
         frame.produced += decoded.len() as u64;
         self.produced += decoded.len();
-        out.extend_from_slice(decoded);
-        // Keep only what a linked block can refer to.
-        if self.window.len() > WINDOW {
-            let drop = self.window.len() - WINDOW;
-            self.window.drain(..drop);
-        }
         Ok(())
+    }
+
+    /// Drop all but the last `keep` bytes of the window. All of it has been
+    /// handed out: nothing is decoded while there is output that has not.
+    fn forget(&mut self, keep: usize) {
+        let drop = self.window.len().saturating_sub(keep);
+        self.window.drain(..drop);
+        self.emitted = self.window.len();
     }
 
     /// Check the frame's content size and checksum as it ends.
@@ -569,6 +575,47 @@ impl Decoder {
             if frame.hash.finish() != expected {
                 return Err(Error::check(FORMAT, "the content checksum does not match"));
             }
+        }
+        Ok(())
+    }
+}
+
+impl Stream for Decoder {
+    const FORMAT: &'static str = FORMAT;
+
+    fn life(&mut self) -> &mut Lifecycle {
+        &mut self.life
+    }
+
+    fn held(&self) -> &[u8] {
+        self.window.get(self.emitted..).unwrap_or(&[])
+    }
+
+    fn release(&mut self, count: usize) {
+        self.emitted += count;
+    }
+
+    fn advance(&mut self, input: &[u8], _want: usize) -> Result<(usize, Stage)> {
+        let mut used = 0;
+        loop {
+            let (piece, stage) = self.piece(input.get(used..).unwrap_or(&[]))?;
+            used += piece;
+            // A block at a time, whole: its size is the frame's choice.
+            if stage != Stage::Working || !self.held().is_empty() {
+                return Ok((used, stage));
+            }
+        }
+    }
+
+    fn end(&mut self) -> Result<()> {
+        let at_boundary = self.pending.is_empty()
+            && self.skipping == 0
+            && matches!(self.expect, Expect::Magic | Expect::LegacySize);
+        if !at_boundary {
+            return Err(Error::truncated(FORMAT, "the input ends inside a frame"));
+        }
+        if self.frames == 0 {
+            return Err(Error::truncated(FORMAT, "the input holds no frame"));
         }
         Ok(())
     }

@@ -147,7 +147,7 @@ fn main() {
     let wanted = |name: &str| sections.is_empty() || sections.iter().any(|s| s == name);
 
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("vectors/brotli");
-    let texts: Vec<(String, Vec<u8>)> =
+    let mut inputs: Vec<(String, Vec<u8>)> =
         ["alice29.txt", "lcet10.txt", "plrabn12.txt", "mapsdatazrh"]
             .iter()
             .map(|name| {
@@ -156,7 +156,6 @@ fn main() {
                 (format!("{name} ({} KB)", data.len() / 1000), data)
             })
             .collect();
-    let mut inputs = texts.clone();
     for name in ["card", "photo", "screenshot"] {
         let rows = otf_compress_conformance::images::filtered_rgba(name);
         inputs.push((format!("{name}, PNG rows ({} KB)", rows.len() / 1000), rows));
@@ -171,9 +170,7 @@ fn main() {
         bench_zstd(&inputs);
     }
     if wanted("brotli") {
-        // The texts only: ours is Dropbox's code, which the images would
-        // time for many minutes at quality 11 to say nothing about ours.
-        bench_brotli(&texts);
+        bench_brotli(&inputs);
     }
     if wanted("snappy") {
         bench_snappy(&inputs);
@@ -313,12 +310,17 @@ fn bench_zstd(inputs: &[(String, Vec<u8>)]) {
 fn bench_brotli(inputs: &[(String, Vec<u8>)]) {
     header(
         "Brotli",
-        "Decoders decode Google's C Brotli stream at each quality (window 22). Ours wraps Dropbox's \
-         Rust port, so those two rows are a check that the wrapper costs nothing.",
+        "Decoders decode Google's C Brotli stream at each quality (window 22). Our decoder is our \
+         own; our encoder is Dropbox's Rust port, so those two rows are a check that wrapping it \
+         costs nothing. The images are at quality 5 only: 11 takes minutes to encode them.",
     );
     for (name, data) in inputs {
         let n = data.len();
+        let image = name.contains("PNG rows");
         for quality in [5_u8, 11] {
+            if image && quality == 11 {
+                continue;
+            }
             let contenders = [
                 Contender {
                     name: "Google brotli",

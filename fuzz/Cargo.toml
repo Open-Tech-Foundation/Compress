@@ -10,6 +10,8 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 otf-compress = { path = "..", features = ["brotli-encode", "zstd", "snappy", "lz4"] }
+# The reference our Brotli decoder is compared with.
+brotli-decompressor = "6.4"
 
 # The fuzz crate is deliberately outside the package: it needs nightly and
 # pulls in libfuzzer, neither of which should burden an ordinary build (P1).

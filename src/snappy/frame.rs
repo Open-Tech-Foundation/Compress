@@ -15,8 +15,8 @@ use alloc::{format, vec::Vec};
 
 use super::{compress_into, decompress_into};
 use crate::checksum::Crc32c;
-use crate::lifecycle::Lifecycle;
-use crate::{Error, Result};
+use crate::lifecycle::{self, Lifecycle, Stage, Stream};
+use crate::{Error, Progress, Result};
 
 const FORMAT: &str = "snappy";
 
@@ -69,8 +69,8 @@ pub fn decompress(data: &[u8], limit: usize) -> Result<Vec<u8>> {
 }
 
 /// An incremental framed-stream decompressor. It holds at most one chunk
-/// (under 400 KiB) between calls: skippable chunks are skipped as they
-/// arrive, not buffered.
+/// (under 400 KiB) between calls, and the 64 KiB the last one decoded to:
+/// skippable chunks are skipped as they arrive, not buffered.
 #[derive(Debug)]
 pub struct Decoder {
     limit: usize,
@@ -80,6 +80,9 @@ pub struct Decoder {
     /// Bytes still to skip of a padding or skippable chunk.
     skipping: usize,
     seen_identifier: bool,
+    /// What the last chunk decoded to, and how much has been handed out.
+    data: Vec<u8>,
+    emitted: usize,
     life: Lifecycle,
 }
 
@@ -93,6 +96,8 @@ impl Decoder {
             pending: Vec::new(),
             skipping: 0,
             seen_identifier: false,
+            data: Vec::new(),
+            emitted: 0,
             life: Lifecycle::Open,
         }
     }
@@ -103,11 +108,18 @@ impl Decoder {
     ///
     /// As [`decompress`]; and after an error, the same error again.
     pub fn push(&mut self, data: &[u8]) -> Result<Vec<u8>> {
-        if let Some(answer) = self.life.before_push(data, FORMAT) {
-            return answer;
-        }
-        let result = self.decode(data);
-        self.life.record(result, false)
+        lifecycle::push(self, data)
+    }
+
+    /// Decode from `input` into `output`, stopping when it is full: see
+    /// [`Progress`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::push`], once the output before the error has been handed
+    /// over.
+    pub fn decode_into(&mut self, input: &[u8], output: &mut [u8]) -> Result<Progress> {
+        lifecycle::decode_into(self, input, output)
     }
 
     /// End the stream: an error if it stops inside a chunk.
@@ -116,19 +128,28 @@ impl Decoder {
     ///
     /// Returns [`Error`] if the stream ends mid-chunk, or after an error.
     pub fn finish(&mut self) -> Result<Vec<u8>> {
-        if let Some(answer) = self.life.before_finish() {
-            return answer;
-        }
-        let result = if self.pending.is_empty() && self.skipping == 0 {
-            Ok(Vec::new())
-        } else {
-            Err(Error::truncated(FORMAT, "the stream ends inside a chunk"))
-        };
-        self.life.record(result, true)
+        lifecycle::finish(self)
+    }
+}
+
+impl Stream for Decoder {
+    const FORMAT: &'static str = FORMAT;
+
+    fn life(&mut self) -> &mut Lifecycle {
+        &mut self.life
     }
 
-    fn decode(&mut self, mut data: &[u8]) -> Result<Vec<u8>> {
-        let mut out = Vec::new();
+    fn held(&self) -> &[u8] {
+        self.data.get(self.emitted..).unwrap_or(&[])
+    }
+
+    fn release(&mut self, count: usize) {
+        self.emitted += count;
+    }
+
+    /// Decode up to and including one chunk that holds data: 64 KiB at most.
+    fn advance(&mut self, input: &[u8], _want: usize) -> Result<(usize, Stage)> {
+        let mut data = input;
         while !data.is_empty() {
             if self.skipping > 0 {
                 let n = self.skipping.min(data.len());
@@ -189,16 +210,35 @@ impl Decoder {
             }
             // Out of `self` for the call, then back, keeping its allocation.
             let mut chunk = core::mem::take(&mut self.pending);
-            let result = self.chunk(kind, chunk.get(4..).unwrap_or(&[]), &mut out);
+            let result = self.chunk(kind, chunk.get(4..).unwrap_or(&[]));
             chunk.clear();
             self.pending = chunk;
+            if result.is_err() {
+                // What a bad chunk decoded to is not output.
+                self.data.clear();
+            }
             result?;
+            if !self.held().is_empty() {
+                return Ok((input.len() - data.len(), Stage::Working));
+            }
         }
-        Ok(out)
+        Ok((input.len(), Stage::Hungry))
     }
 
-    /// Decode one whole chunk's body, appending its data to `out`.
-    fn chunk(&mut self, kind: u8, body: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    fn end(&mut self) -> Result<()> {
+        if self.pending.is_empty() && self.skipping == 0 {
+            Ok(())
+        } else {
+            Err(Error::truncated(FORMAT, "the stream ends inside a chunk"))
+        }
+    }
+}
+
+impl Decoder {
+    /// Decode one whole chunk's body into `data`.
+    fn chunk(&mut self, kind: u8, body: &[u8]) -> Result<()> {
+        self.data.clear();
+        self.emitted = 0;
         if kind == STREAM_IDENTIFIER {
             if body != IDENTIFIER.get(4..).unwrap_or(&[]) {
                 return Err(Error::malformed(FORMAT, "the stream identifier is wrong"));
@@ -213,7 +253,6 @@ impl Decoder {
             ));
         };
         let expected = u32::from_le_bytes([a, b, c, d]);
-        let start = out.len();
         let room = self.limit - self.produced;
         if kind == COMPRESSED {
             let stated = super::decompressed_len(payload)?;
@@ -223,7 +262,7 @@ impl Decoder {
                     format!("a chunk holds {stated} bytes, over the 65,536 allowed"),
                 ));
             }
-            decompress_into(payload, room, out).map_err(|e| {
+            decompress_into(payload, room, &mut self.data).map_err(|e| {
                 if e.kind() == crate::ErrorKind::LimitExceeded {
                     self.limit_error()
                 } else {
@@ -234,13 +273,12 @@ impl Decoder {
             if payload.len() > room {
                 return Err(self.limit_error());
             }
-            out.extend_from_slice(payload);
+            self.data.extend_from_slice(payload);
         }
-        let data = out.get(start..).unwrap_or(&[]);
-        if masked(data) != expected {
+        if masked(&self.data) != expected {
             return Err(Error::check(FORMAT, "a chunk's CRC-32C does not match"));
         }
-        self.produced += data.len();
+        self.produced += self.data.len();
         Ok(())
     }
 

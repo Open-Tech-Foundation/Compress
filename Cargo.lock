@@ -32,5 +32,4 @@ name = "otf-compress"
 version = "0.3.0"
 dependencies = [
  "brotli",
- "brotli-decompressor",
 ]

@@ -37,6 +37,10 @@ fetch brotli "https://raw.githubusercontent.com/google/brotli/v1.2.0/tests/testd
 # golden-decompression-errors must be rejected, golden-dictionaries must load.
 fetch zstd "https://raw.githubusercontent.com/facebook/zstd/v1.5.7/tests"
 
+# The RFC whose dictionary and tables our Brotli decoder carries, for
+# scripts/gen-brotli-tables.py and the test that checks its output.
+fetch rfc "https://www.rfc-editor.org/rfc"
+
 # Images whose PNG-filtered rows the benchmarks compress: this organisation's
 # own 1200x630 social card, a photograph (kodim23 of the Kodak set, released
 # for unrestricted use), and the Helix editor's screenshot (MPL-2.0).

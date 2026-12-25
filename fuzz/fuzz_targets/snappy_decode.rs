@@ -6,7 +6,7 @@
 use libfuzzer_sys::fuzz_target;
 use otf_compress::ErrorKind;
 use otf_compress::snappy::{self, frame, xerial};
-use otf_compress_fuzz::{made, record};
+use otf_compress_fuzz::{Rng, decode_cut, made, record};
 
 const LIMIT: usize = 1 << 20;
 
@@ -43,10 +43,7 @@ fn check(data: &[u8]) -> bool {
         let again = snappy::compress(&out).unwrap();
         assert_eq!(snappy::decompress(&again, LIMIT).unwrap(), out);
     }
-    if let Ok(out) = frame::decompress(data, LIMIT) {
-        assert!(out.len() <= LIMIT);
-        reached |= !out.is_empty();
-    }
+    reached |= frames(data);
     if let Ok(out) = xerial::decompress(data, LIMIT) {
         assert!(out.len() <= LIMIT);
         reached |= !out.is_empty();
@@ -55,14 +52,26 @@ fn check(data: &[u8]) -> bool {
     // fuzzer reaches chunk parsing without having to find it.
     let mut framed = vec![0xFF, 6, 0, 0, b's', b'N', b'a', b'P', b'p', b'Y'];
     framed.extend_from_slice(data);
-    if let Ok(out) = frame::decompress(&framed, LIMIT) {
-        assert!(out.len() <= LIMIT);
-        reached |= !out.is_empty();
-    }
-    reached
+    reached | frames(&framed)
 }
 
 /// How many bytes the preamble takes.
 fn preamble(data: &[u8]) -> usize {
     data.iter().take_while(|&&byte| byte & 0x80 != 0).count() + 1
+}
+
+/// Decode frames whole, and with input and output cut at random. Returns
+/// whether anything was decoded.
+fn frames(data: &[u8]) -> bool {
+    let whole = frame::decompress(data, LIMIT);
+    let mut decoder = frame::Decoder::new(LIMIT);
+    let mut rng = Rng::new(data.len() as u64 * 0x9E37_79B9 + 7);
+    let (out, result) = decode_cut(data, &mut rng, LIMIT, |i, o| decoder.decode_into(i, o));
+    let result = result.and_then(|()| decoder.finish());
+    match (whole, result) {
+        (Ok(whole), Ok(rest)) => assert!(rest.is_empty() && whole == out, "streaming disagrees"),
+        (Err(a), Err(b)) => assert_eq!(a.kind(), b.kind()),
+        (a, b) => panic!("one-shot {:?}, streamed {b:?}", a.map(|o| o.len())),
+    }
+    !out.is_empty()
 }

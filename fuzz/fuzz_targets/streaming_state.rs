@@ -4,6 +4,8 @@
 //!
 //! - any chunking, empty chunks included, agrees with one-shot decoding:
 //!   the same output, or an error of the same kind;
+//! - so does any cutting of the output, through `decode_into`, with the same
+//!   output before an error too;
 //! - output never passes the limit;
 //! - after an error, every call returns that same error;
 //! - after `finish`, input is an error and `finish` returns nothing.
@@ -15,8 +17,8 @@
 use libfuzzer_sys::fuzz_target;
 use otf_compress::lz4::frame as lz4_frame;
 use otf_compress::snappy::frame;
-use otf_compress::{Error, ErrorKind, Level, brotli, deflate, gzip, zlib, zstd};
-use otf_compress_fuzz::{made, record};
+use otf_compress::{Error, ErrorKind, Level, Progress, brotli, deflate, gzip, zlib, zstd};
+use otf_compress_fuzz::{Rng, decode_cut, made, record};
 
 const LIMIT: usize = 1 << 20;
 
@@ -52,6 +54,18 @@ impl Decoder {
             Self::Zstd(d) => d.push(data),
             Self::Snappy(d) => d.push(data),
             Self::Lz4(d) => d.push(data),
+        }
+    }
+
+    fn decode_into(&mut self, input: &[u8], output: &mut [u8]) -> Result<Progress, Error> {
+        match self {
+            Self::Deflate(d) => d.decode_into(input, output),
+            Self::Zlib(d) => d.decode_into(input, output),
+            Self::Gzip(d) => d.decode_into(input, output),
+            Self::Brotli(d) => d.decode_into(input, output),
+            Self::Zstd(d) => d.decode_into(input, output),
+            Self::Snappy(d) => d.decode_into(input, output),
+            Self::Lz4(d) => d.decode_into(input, output),
         }
     }
 
@@ -174,6 +188,26 @@ fn check(which: u8, seed: [u8; 8], data: &[u8]) -> bool {
             expected.as_ref().map(Vec::len),
             result
         ),
+    }
+
+    // Through `decode_into`, whatever the cuts: the same answer, and the same
+    // output even before an error.
+    let limited = |seed| {
+        let mut decoder = Decoder::new(which, LIMIT);
+        let mut rng = Rng::new(seed);
+        let (out, result) = decode_cut(data, &mut rng, LIMIT, |i, o| decoder.decode_into(i, o));
+        let result = result.and_then(|()| {
+            assert!(decoder.finish()?.is_empty(), "output was left");
+            Ok(())
+        });
+        (out, result)
+    };
+    let (first, second) = (limited(next()), limited(next()));
+    assert_eq!(first.1, second.1, "the cuts change the error");
+    assert!(first.0 == second.0, "the cuts change the output");
+    match &result {
+        Ok(()) => assert!(first.1.is_ok() && first.0 == out),
+        Err(_) => assert!(first.1.is_err() && first.0.starts_with(&out)),
     }
 
     // Whatever happened, later calls keep the contract.

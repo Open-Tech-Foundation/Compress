@@ -9,6 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `decode_into(input, output)` on every streaming decoder (deflate, zlib,
+  gzip, Brotli, Zstandard, LZ4 frames and Snappy frames): decode into a buffer
+  the caller gives, and stop when it is full. It returns a `Progress`: how much
+  input was used, how much output produced, and a `Status`, whether the decoder
+  needs input, needs room for more output, or has finished. What is left stays
+  for the next call. `push` still returns everything its input expands to,
+  which for a decompression bomb handed over whole was the entire bomb. The
+  output, and any error after it, are the same however input and output are
+  cut. No decoder holds more meanwhile than its window and about one block:
+  `conformance/tests/memory.rs` measures it on a 64 MiB bomb in each format.
 - `exact()` on the streaming deflate, zlib and gzip decoders holds the input
   to exactly one stream: a byte after it is a `Malformed` error. By default
   deflate and zlib ignore what follows the stream, as PDF's Flate streams
@@ -21,6 +31,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Brotli decoding is our own code**, written from RFC 7932, and the `brotli`
+  feature no longer has any dependency. `brotli-decompressor` and
+  `alloc-no-stdlib` leave the crate unless `brotli-encode` is on, whose encoder,
+  Dropbox's, needs them. The API is unchanged. The dictionary, transformations
+  and context tables are generated from the RFC's text
+  (`scripts/gen-brotli-tables.py`) and tested against it. The decoder gives the
+  same answer as Dropbox's, now a test reference only, on Google's vectors, on
+  the corpus and on 60,000 damaged streams.
+- Brotli errors now say what is wrong with a stream, and one that ends early is
+  `Truncated` only if nothing before that was invalid. A meta-block that would
+  pass the output limit is refused at its header. The window held is now
+  capped by the output limit.
+- zlib's Adler-32 is checked when its last byte arrives, not in `finish`, so a
+  mismatch may now be `push`'s error. A gzip or zlib decoder holds only a
+  few bytes of input between calls, no longer up to 64 KiB.
 - Deflate, zlib and gzip compress 1.4–4 times as fast at every level, and
   smaller at every level on every benchmark input. Levels 1 and 2 look at two
   candidates per position and skip most of the inside of flat image rows;

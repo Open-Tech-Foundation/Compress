@@ -10,6 +10,22 @@ pub(crate) const WIDE: usize = 16;
 /// How far past its end a copy may write.
 pub(crate) const SLACK: usize = 2 * WIDE;
 
+/// How large to make a window that has `length` bytes, needs `least`, and
+/// will need at most about `most`.
+///
+/// Twice what it was, as `Vec` does, until a sixteenth of the most, and then
+/// all of it: the old and the new are both held while one is copied to the
+/// other, so doubling to the end would take half as much again.
+#[cfg(any(feature = "brotli", feature = "zstd"))]
+pub(crate) fn grown(length: usize, least: usize, most: usize) -> usize {
+    let double = length.saturating_mul(2).max(least);
+    if double > most / 16 {
+        most.max(least)
+    } else {
+        double
+    }
+}
+
 /// Copy sixteen bytes within `out`.
 #[inline(always)]
 pub(crate) fn copy_sixteen(out: &mut [u8], from: usize, to: usize) {
@@ -38,7 +54,13 @@ pub(crate) fn copy_wide(out: &mut [u8], from: usize, at: usize, length: usize) {
         repeat_wide(out, from, at, length);
         return;
     }
-    copy_sixteen(out, from, at);
+    // Split where the match goes, so that one check of each half is enough.
+    if let Some((before, after)) = out.split_at_mut_checked(at) {
+        let source = before.get(from..).and_then(|b| b.first_chunk::<WIDE>());
+        if let (Some(&bytes), Some(slot)) = (source, after.first_chunk_mut::<WIDE>()) {
+            *slot = bytes;
+        }
+    }
     if length <= WIDE {
         return;
     }
@@ -57,6 +79,23 @@ pub(crate) fn copy_wide(out: &mut [u8], from: usize, at: usize, length: usize) {
         return;
     }
     let mut done = WIDE;
+    while done < length {
+        copy_sixteen(out, from + done, at + done);
+        done += WIDE;
+    }
+}
+
+/// Copy `length` bytes from `from` to `at`, whichever comes first, writing up
+/// to fifteen bytes beyond: the two must be further apart than that.
+#[inline(always)]
+pub(crate) fn copy_apart(out: &mut [u8], from: usize, at: usize, length: usize) {
+    if length > 4 * WIDE {
+        if from.max(at) + length <= out.len() {
+            out.copy_within(from..from + length, at);
+        }
+        return;
+    }
+    let mut done = 0;
     while done < length {
         copy_sixteen(out, from + done, at + done);
         done += WIDE;
@@ -125,6 +164,30 @@ mod tests {
     use alloc::vec::Vec;
 
     use super::*;
+
+    #[cfg(any(feature = "brotli", feature = "zstd"))]
+    #[test]
+    fn windows_grow_by_doubling_and_then_at_once() {
+        assert_eq!(grown(0, 10, 1 << 20), 10);
+        assert_eq!(grown(10, 11, 1 << 20), 20);
+        assert_eq!(grown(40_000, 40_001, 1 << 20), 1 << 20);
+        assert_eq!(grown(1 << 19, (1 << 20) + 5, 1 << 20), (1 << 20) + 5);
+        assert_eq!(grown(5, 6, usize::MAX), 10);
+    }
+
+    #[test]
+    fn copies_far_apart_match_a_byte_loop_either_way() {
+        let original: Vec<u8> = (0..2000_u32).map(|i| (i * 7 + i / 256) as u8).collect();
+        for (from, at) in [(0, 1000), (1000, 0)] {
+            for length in (1..=100).chain([900]) {
+                let mut wide = original.clone();
+                copy_apart(&mut wide, from, at, length);
+                assert_eq!(wide[at..at + length], original[from..from + length]);
+                assert_eq!(wide[from..from + length], original[from..from + length]);
+                assert!(wide[at + length + WIDE..][..50] == original[at + length + WIDE..][..50]);
+            }
+        }
+    }
 
     #[test]
     fn wide_copies_match_a_byte_loop_at_every_length() {

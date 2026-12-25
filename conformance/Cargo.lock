@@ -185,7 +185,6 @@ name = "otf-compress"
 version = "0.3.0"
 dependencies = [
  "brotli",
- "brotli-decompressor",
 ]
 
 [[package]]
@@ -193,6 +192,7 @@ name = "otf-compress-conformance"
 version = "0.0.0"
 dependencies = [
  "brotli",
+ "brotli-decompressor",
  "brotlic",
  "flate2",
  "lz4",

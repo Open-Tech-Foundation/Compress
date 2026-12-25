@@ -15,8 +15,10 @@ flate2 = { version = "1", default-features = false, features = ["zlib"] }
 weezl = "0.1"
 # Dropbox's port of Google's Brotli encoder: the reference encoder for every
 # quality and window (the `brotli` CLI is used too, from `tests/`, when it is
-# installed). Its decoder lets the large-window test prove a stream is valid.
+# installed). And their port of its decoder, which ours is tested against on
+# good and damaged streams.
 brotli = "9.1"
+brotli-decompressor = "6.4"
 # Pure-Rust comparisons for the benchmarks: flate2's default backend, a Rust
 # port of zlib, and the main pure-Rust Zstandard crate.
 miniz_oxide = "0.9"

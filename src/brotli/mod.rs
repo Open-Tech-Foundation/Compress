@@ -1,9 +1,9 @@
 //! Brotli (RFC 7932).
 //!
-//! The codec is Dropbox's pure-Rust port of Google's reference implementation
-//! (`brotli-decompressor`, and `brotli` for encoding with the `brotli-encode`
-//! feature), with no `unsafe`, under our API (P1): the output limit,
-//! streaming with bounded memory, and our [`Error`].
+//! Decoding is our own, written from the RFC, whose dictionary and tables it
+//! carries (`scripts/gen-brotli-tables.py` reads them out of its text).
+//! Encoding, with the `brotli-encode` feature, is Dropbox's pure-Rust port of
+//! Google's encoder, with no `unsafe`, under our API (P1).
 //!
 //! Only RFC 7932 streams are accepted. The non-standard "large window"
 //! extension, which lets a stream demand a window of up to 1 GiB, is
@@ -21,24 +21,32 @@
 //! # }
 //! ```
 
+mod codes;
+mod decode;
 #[cfg(feature = "brotli-encode")]
 mod encode;
+#[cfg(feature = "brotli-encode")]
 mod heap;
+mod tables;
+mod words;
 
 #[cfg(feature = "brotli-encode")]
 pub use encode::{Encoder, Options, Quality, compress, compress_with};
 
-use alloc::boxed::Box;
-use alloc::{format, string::String, vec::Vec};
+use alloc::{boxed::Box, vec::Vec};
 use core::fmt;
 
-use brotli_decompressor::{BrotliDecompressStream, BrotliResult, BrotliState};
+use crate::lifecycle::{self, Lifecycle, Stage, Stream};
+use crate::{Error, Progress, Result};
+use decode::Core;
 
-use crate::{Error, Result};
-use heap::Heap;
+fn malformed(detail: &str) -> Error {
+    Error::malformed("brotli", detail)
+}
 
-/// Output is produced in pieces of at most this many bytes.
-const CHUNK: usize = 64 * 1024;
+fn truncated() -> Error {
+    Error::truncated("brotli", "stream is truncated")
+}
 
 /// Decompress a whole Brotli stream, producing at most `limit` bytes.
 ///
@@ -47,33 +55,26 @@ const CHUNK: usize = 64 * 1024;
 /// Returns [`Error`] for a malformed or truncated stream, bytes after its
 /// end, or output beyond `limit`.
 pub fn decompress(data: &[u8], limit: usize) -> Result<Vec<u8>> {
-    let mut decoder = Decoder::new(limit);
-    let mut out = decoder.push(data)?;
-    out.extend_from_slice(&decoder.finish()?);
-    Ok(out)
+    Core::whole(data, limit)
 }
 
 /// An incremental Brotli decompressor.
 ///
-/// Memory is bounded by the stream's window (at most 16 MiB under RFC 7932)
-/// and the decoder's tables, not by the length of the output.
+/// Memory is bounded by the stream's window (at most 16 MiB under RFC 7932),
+/// 65 KiB more for output not yet handed over, and the decoder's tables, not
+/// by the length of the output. The window is allocated as output comes, so a
+/// short stream costs little whatever window it asks for.
 pub struct Decoder {
-    life: crate::lifecycle::Lifecycle,
-    state: Box<BrotliState<Heap, Heap, Heap>>,
-    produced: usize,
-    limit: usize,
-    finished: bool,
-    /// Output space, kept between calls: one allocation per decoder, not
-    /// per `push`, so tiny pushes cost no more than their bytes.
-    buffer: Vec<u8>,
+    life: Lifecycle,
+    core: Box<Core>,
 }
 
 impl fmt::Debug for Decoder {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Decoder")
-            .field("produced", &self.produced)
-            .field("limit", &self.limit)
-            .field("finished", &self.finished)
+            .field("produced", &self.core.produced())
+            .field("limit", &self.core.limit())
+            .field("finished", &self.core.is_finished())
             .finish_non_exhaustive()
     }
 }
@@ -83,19 +84,15 @@ impl Decoder {
     #[must_use]
     pub fn new(limit: usize) -> Self {
         Self {
-            state: Box::new(BrotliState::new_strict(Heap, Heap, Heap)),
-            life: crate::lifecycle::Lifecycle::default(),
-            buffer: Vec::new(),
-            produced: 0,
-            limit,
-            finished: false,
+            life: Lifecycle::default(),
+            core: Core::new(limit),
         }
     }
 
     /// Whether the end of the stream has been decoded.
     #[must_use]
     pub const fn is_finished(&self) -> bool {
-        self.finished
+        self.core.is_finished()
     }
 
     /// Supply more compressed bytes and return whatever they decoded to.
@@ -108,11 +105,18 @@ impl Decoder {
     /// Returns [`crate::Error`] for malformed input, output beyond the
     /// limit, input after `finish`, or an earlier error.
     pub fn push(&mut self, data: &[u8]) -> Result<Vec<u8>> {
-        if let Some(answer) = self.life.before_push(data, "brotli") {
-            return answer;
-        }
-        let result = self.push_inner(data);
-        self.life.record(result, false)
+        lifecycle::push(self, data)
+    }
+
+    /// Decode from `input` into `output`, stopping when it is full: see
+    /// [`Progress`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::push`], once the output before the error has been handed
+    /// over.
+    pub fn decode_into(&mut self, input: &[u8], output: &mut [u8]) -> Result<Progress> {
+        lifecycle::decode_into(self, input, output)
     }
 
     /// Declare the input over and return the last of the output. Calling it
@@ -123,109 +127,36 @@ impl Decoder {
     /// Returns [`crate::Error`] if the input ended early or was invalid, or
     /// for an earlier error.
     pub fn finish(&mut self) -> Result<Vec<u8>> {
-        if let Some(answer) = self.life.before_finish() {
-            return answer;
-        }
-        let result = self.finish_inner();
-        self.life.record(result, true)
-    }
-
-    /// Supply more compressed bytes and return whatever they decoded to.
-    ///
-    /// # Errors
-    ///
-    /// As [`decompress`], except that truncation is reported by
-    /// [`Decoder::finish`].
-    fn push_inner(&mut self, data: &[u8]) -> Result<Vec<u8>> {
-        let mut out = Vec::new();
-        if data.is_empty() {
-            return Ok(out);
-        }
-        if self.finished {
-            return Err(trailing());
-        }
-        let mut available_in = data.len();
-        let mut input_offset = 0;
-        loop {
-            // Never ask for more than one byte past the limit, so exceeding
-            // it is detected without producing the excess.
-            let room = (self.limit - self.produced).saturating_add(1).min(CHUNK);
-            if self.buffer.len() < room {
-                self.buffer.resize(room, 0);
-            }
-            let buffer = self.buffer.get_mut(..room).unwrap_or(&mut []);
-            let mut available_out = room;
-            let mut output_offset = 0;
-            let mut total_out = 0;
-            let result = BrotliDecompressStream(
-                &mut available_in,
-                &mut input_offset,
-                data,
-                &mut available_out,
-                &mut output_offset,
-                buffer,
-                &mut total_out,
-                &mut self.state,
-            );
-            let produced = buffer.get(..output_offset).unwrap_or(&[]);
-            if self.produced + produced.len() > self.limit {
-                return Err(Error::limit(
-                    "brotli",
-                    format!("stream expands beyond the {} byte limit", self.limit),
-                ));
-            }
-            self.produced += produced.len();
-            out.extend_from_slice(produced);
-            match result {
-                BrotliResult::NeedsMoreOutput => {}
-                BrotliResult::NeedsMoreInput => return Ok(out),
-                BrotliResult::ResultSuccess => {
-                    self.finished = true;
-                    if available_in > 0 {
-                        return Err(trailing());
-                    }
-                    return Ok(out);
-                }
-                BrotliResult::ResultFailure => return Err(self.failure()),
-            }
-        }
-    }
-
-    /// Declare the input over.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Error`] if the stream did not reach its end.
-    fn finish_inner(&mut self) -> Result<Vec<u8>> {
-        if self.finished {
-            Ok(Vec::new())
-        } else {
-            Err(Error::truncated("brotli", "stream is truncated"))
-        }
-    }
-
-    /// The decoder's reason for a failure, in words.
-    fn failure(&self) -> Error {
-        // `BROTLI_DECODER_ERROR_FORMAT_PADDING_1` becomes "format padding 1".
-        let code = format!("{:?}", self.state.error_code);
-        let words: String = code
-            .trim_start_matches("BROTLI_DECODER_ERROR_")
-            .trim_start_matches("BROTLI_DECODER_")
-            .chars()
-            .map(|c| {
-                if c == '_' {
-                    ' '
-                } else {
-                    c.to_ascii_lowercase()
-                }
-            })
-            .collect();
-        Error::malformed("brotli", format!("invalid stream ({words})"))
+        lifecycle::finish(self)
     }
 }
 
-fn trailing() -> Error {
-    Error::malformed("brotli", "bytes follow the end of the stream")
+impl Stream for Decoder {
+    const FORMAT: &'static str = "brotli";
+
+    fn life(&mut self) -> &mut Lifecycle {
+        &mut self.life
+    }
+
+    fn held(&self) -> &[u8] {
+        self.core.waiting()
+    }
+
+    fn release(&mut self, count: usize) {
+        self.core.take(count);
+    }
+
+    fn advance(&mut self, input: &[u8], want: usize) -> Result<(usize, Stage)> {
+        self.core.advance(input, want)
+    }
+
+    fn end(&mut self) -> Result<()> {
+        if self.is_finished() {
+            Ok(())
+        } else {
+            Err(truncated())
+        }
+    }
 }
 
 #[cfg(test)]
@@ -307,7 +238,7 @@ mod tests {
         // not define and the decoder refuses.
         let error = decompress(&[0x11, 0x3e], 100).unwrap_err();
         assert_eq!(error.format(), "brotli");
-        assert!(error.to_string().contains("invalid stream"), "{error}");
+        assert!(error.to_string().contains("window bits"), "{error}");
         // Reserved meta-block bits set.
         assert!(decompress(&[0x1b, 0x13, 0x00, 0x00, 0xff, 0xff], 100).is_err());
     }

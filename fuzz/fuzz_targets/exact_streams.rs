@@ -11,8 +11,8 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use otf_compress::{Error, ErrorKind, Level, deflate, gzip, zlib};
-use otf_compress_fuzz::{made, record};
+use otf_compress::{Error, ErrorKind, Level, Progress, deflate, gzip, zlib};
+use otf_compress_fuzz::{Rng, decode_cut, made, record};
 
 const LIMIT: usize = 1 << 20;
 
@@ -39,6 +39,14 @@ impl Decoder {
             Self::Deflate(d) => d.push(data),
             Self::Zlib(d) => d.push(data),
             Self::Gzip(d) => d.push(data),
+        }
+    }
+
+    fn decode_into(&mut self, input: &[u8], output: &mut [u8]) -> Result<Progress, Error> {
+        match self {
+            Self::Deflate(d) => d.decode_into(input, output),
+            Self::Zlib(d) => d.decode_into(input, output),
+            Self::Gzip(d) => d.decode_into(input, output),
         }
     }
 
@@ -123,6 +131,15 @@ fn check(which: u8, seed: [u8; 8], data: &[u8]) -> bool {
             whole.as_ref().map(Vec::len),
             chunked.as_ref().map(Vec::len)
         ),
+    }
+    // And with the output cut as well.
+    let mut decoder = Decoder::new(which, true);
+    let mut rng = Rng::new(u64::from_le_bytes(seed));
+    let (out, result) = decode_cut(data, &mut rng, LIMIT, |i, o| decoder.decode_into(i, o));
+    match (&whole, result.and_then(|()| decoder.finish())) {
+        (Ok(a), Ok(rest)) => assert!(rest.is_empty() && *a == out, "the cuts change the output"),
+        (Err(a), Err(b)) => assert_eq!(a.kind(), b.kind()),
+        (a, b) => panic!("whole {:?}, cut {b:?}", a.as_ref().map(Vec::len)),
     }
     let mut reached = whole.as_ref().is_ok_and(|out| !out.is_empty());
     let lenient = decode(Decoder::new(which, false), data, || usize::MAX);

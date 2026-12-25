@@ -7,7 +7,7 @@
 use alloc::boxed::Box;
 use alloc::vec;
 
-use brotli_decompressor::{Allocator, SliceWrapper, SliceWrapperMut};
+use brotli::{Allocator, SliceWrapper, SliceWrapperMut};
 
 /// A block of memory handed to the Brotli crates.
 #[derive(Debug, Default)]
