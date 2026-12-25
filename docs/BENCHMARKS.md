@@ -1,6 +1,6 @@
 # Benchmarks
 
-**Measured:** 2026-12-24 · Intel Core i7-8700K @ 3.70 GHz, one thread ·
+**Measured:** 2026-12-24, Brotli 2026-12-25 · Intel Core i7-8700K @ 3.70 GHz, one thread ·
 rustc 1.100.1, release build
 
 P8: each format is measured against its reference from the first release,
@@ -31,7 +31,7 @@ since other work on the machine slowed some. Regenerate with `tsr bench` (after
 | `miniz_oxide` | 0.9.1 (flate2's default backend) | safe Rust |
 | `zlib-rs` | 0.6.9 (a port of zlib-ng) | Rust, `unsafe` + SIMD |
 | `ruzstd` | 0.9.1 | Rust, some `unsafe` |
-| Dropbox `brotli` | 9.1.3 (which ours wraps) | safe Rust in the build used |
+| Dropbox `brotli` | 9.1.3 (our encoder wraps it) | safe Rust in the build used |
 | `weezl` | 0.1.12 | safe Rust |
 | `snap` | 1.1.2 | Rust, `unsafe` |
 | liblz4 | 1.10.0, via `lz4` 1.28.1, `lz4-sys` 1.11.1 | C |
@@ -40,7 +40,8 @@ since other work on the machine slowed some. Regenerate with `tsr bench` (after
 Inputs are classic corpus files shipped with Google's Brotli test vectors
 (three texts and a binary map tile) and three images as a PNG encoder hands
 them to deflate, filtered RGBA rows: a 1200×630 card, a photograph and a
-screenshot. Brotli runs on the first four only.
+screenshot. Brotli runs on the images at quality 5 only: 11 takes minutes to
+encode them.
 
 ## Summary
 
@@ -54,8 +55,8 @@ better for speed, below 1 is better for size.
 | zlib | zlib (C) | 0.82–1.00 | 1.13–4.40 | 1.38–4.06 |
 | zlib | `miniz_oxide` (safe Rust) | 0.75–1.00 | 0.71–2.33 | 1.16–1.80 |
 | zlib | `zlib-rs` (Rust, `unsafe` + SIMD) | 0.67–1.04 | 0.51–2.72 | 0.78–1.00 |
-| Brotli | Google Brotli (C) | 1.00–1.00 | 0.61–1.00 | 0.97–1.10 |
-| Brotli | Dropbox `brotli` (safe Rust) | 1.00–1.00 | 1.00–1.04 | 0.99–1.09 |
+| Brotli | Google Brotli (C) | 1.00–1.03 | 0.46–0.76 | 0.93–2.52 |
+| Brotli | Dropbox `brotli` (safe Rust) | 1.00–1.00 | 0.94–1.06 | 0.88–1.23 |
 | LZW | `weezl` (safe Rust) | 1.00–1.00 | 1.36–1.74 | 1.54–4.52 |
 | Snappy | `snap` (Rust, `unsafe`) | 0.95–1.00 | 0.78–0.91 | 0.73–1.18 |
 | LZ4 | liblz4 (C) | 1.00–1.11 | 0.10–1.39 | 0.59–1.00 |
@@ -99,6 +100,43 @@ encodes at least as fast as `miniz_oxide`, but for the cases below.
   12, though over three times `lz4_flex`'s speed. It is nearly all long
   matches, which gain nothing from faster short ones; the likely cost is
   clearing the output buffer before writing it.
+
+## Our own Brotli decoder
+
+0.4 replaces the wrapper around Dropbox's decoder with our own. The build
+before (`729a882`) and the one after ran in turn on one core, the best of three
+passes each. Decoding, MB/s:
+
+| Input | Quality | Before (wrapper) | After | After ÷ before | After ÷ Dropbox | After ÷ Google |
+|---|---|---|---|---|---|---|
+| alice29.txt (152 KB) | 5 | 447 | 405 | 0.91 | 0.88 | 0.93 |
+| alice29.txt (152 KB) | 11 | 385 | 383 | 0.99 | 0.99 | 1.01 |
+| lcet10.txt (426 KB) | 5 | 521 | 481 | 0.92 | 0.91 | 0.96 |
+| lcet10.txt (426 KB) | 11 | 446 | 464 | 1.04 | 1.05 | 1.06 |
+| plrabn12.txt (481 KB) | 5 | 439 | 398 | 0.91 | 0.90 | 0.96 |
+| plrabn12.txt (481 KB) | 11 | 404 | 386 | 0.96 | 0.95 | 0.98 |
+| mapsdatazrh (285 KB) | 5 | 308 | 314 | 1.02 | 1.09 | 1.01 |
+| mapsdatazrh (285 KB) | 11 | 243 | 219 | 0.90 | 0.94 | 1.03 |
+| card, PNG rows (3024 KB) | 5 | 2735 | 2862 | 1.05 | 1.07 | 1.27 |
+| photo, PNG rows (1573 KB) | 5 | 416 | 400 | 0.96 | 0.95 | 1.01 |
+| screenshot, PNG rows (12382 KB) | 5 | 5242 | 6580 | 1.26 | 1.23 | 2.52 |
+
+**Target missed.** It was at least the speed of Dropbox's decoder on every
+input. Ours is at 0.88–1.23× of it, median 0.95×: ahead on the card, the
+screenshot and two of the eight text and map cases, up to 12% behind on the
+rest. Against what 0.3 shipped the median is 0.96×, and against Google's C
+1.01×. What is left is spread over the loop for literals and short matches,
+where each table lookup and copy is still bounds-checked. Small
+differences mean little: moving code around in the program is enough to change
+them. Dropbox's own unchanged decoder is up to 9% faster in the after build than
+in the before, and in a separate check unchanged code of ours moved by up to 17%
+between builds.
+
+Every other streaming decoder now goes through one driver, for `decode_into`.
+Decoding speed of the one-shot functions, after ÷ before, median of the
+benchmark's inputs: zlib 1.05, Zstandard 1.01, Snappy 1.12, LZ4 0.97. All are
+within that effect, so the tables below keep the figures of the optimization
+pass for them.
 
 ## Results
 
@@ -379,34 +417,45 @@ more than their 2,377: each frame is too small to compress on its own.
 
 ### Brotli
 
-Decoders decode Google's C Brotli stream at each quality (window 22). Ours wraps Dropbox's Rust port, so those two rows are a check that the wrapper costs nothing.
+Decoders decode Google's C Brotli stream at each quality (window 22). Our
+decoder is our own; our encoder is Dropbox's Rust port, so for encoding those two
+rows are a check that wrapping it costs nothing.
 
 | Input | Setting | Implementation | Kind | Size | Encode MB/s | Decode MB/s |
 |---|---|---|---|---|---|---|
-| alice29.txt (152 KB) | quality 5 | Google brotli | C | 52809 | 36 | 411 |
-| alice29.txt (152 KB) | quality 5 | **otf-compress** | safe Rust | 52808 | 27 | 426 |
-| alice29.txt (152 KB) | quality 5 | brotli (Dropbox) | safe Rust | 52808 | 27 | 406 |
-| alice29.txt (152 KB) | quality 11 | Google brotli | C | 46487 | 1 | 354 |
-| alice29.txt (152 KB) | quality 11 | **otf-compress** | safe Rust | 46493 | 1 | 370 |
-| alice29.txt (152 KB) | quality 11 | brotli (Dropbox) | safe Rust | 46493 | 1 | 374 |
+| alice29.txt (152 KB) | quality 5 | Google brotli | C | 52809 | 38 | 435 |
+| alice29.txt (152 KB) | quality 5 | **otf-compress** | safe Rust | 52808 | 29 | 405 |
+| alice29.txt (152 KB) | quality 5 | brotli (Dropbox) | safe Rust | 52808 | 30 | 458 |
+| alice29.txt (152 KB) | quality 11 | Google brotli | C | 46487 | 1 | 380 |
+| alice29.txt (152 KB) | quality 11 | **otf-compress** | safe Rust | 46493 | 1 | 383 |
+| alice29.txt (152 KB) | quality 11 | brotli (Dropbox) | safe Rust | 46493 | 1 | 387 |
 | lcet10.txt (426 KB) | quality 5 | Google brotli | C | 133991 | 41 | 503 |
-| lcet10.txt (426 KB) | quality 5 | **otf-compress** | safe Rust | 133997 | 31 | 521 |
-| lcet10.txt (426 KB) | quality 5 | brotli (Dropbox) | safe Rust | 133997 | 31 | 484 |
-| lcet10.txt (426 KB) | quality 11 | Google brotli | C | 113416 | 1 | 435 |
-| lcet10.txt (426 KB) | quality 11 | **otf-compress** | safe Rust | 113445 | 1 | 435 |
-| lcet10.txt (426 KB) | quality 11 | brotli (Dropbox) | safe Rust | 113445 | 1 | 416 |
-| plrabn12.txt (481 KB) | quality 5 | Google brotli | C | 186038 | 35 | 413 |
-| plrabn12.txt (481 KB) | quality 5 | **otf-compress** | safe Rust | 186038 | 26 | 429 |
-| plrabn12.txt (481 KB) | quality 5 | brotli (Dropbox) | safe Rust | 186038 | 25 | 395 |
-| plrabn12.txt (481 KB) | quality 11 | Google brotli | C | 163267 | 1 | 389 |
-| plrabn12.txt (481 KB) | quality 11 | **otf-compress** | safe Rust | 163158 | 1 | 379 |
-| plrabn12.txt (481 KB) | quality 11 | brotli (Dropbox) | safe Rust | 163158 | 1 | 364 |
-| mapsdatazrh (285 KB) | quality 5 | Google brotli | C | 167912 | 59 | 314 |
-| mapsdatazrh (285 KB) | quality 5 | **otf-compress** | safe Rust | 167913 | 36 | 306 |
-| mapsdatazrh (285 KB) | quality 5 | brotli (Dropbox) | safe Rust | 167913 | 36 | 284 |
-| mapsdatazrh (285 KB) | quality 11 | Google brotli | C | 159339 | 0 | 213 |
-| mapsdatazrh (285 KB) | quality 11 | **otf-compress** | safe Rust | 159647 | 1 | 234 |
-| mapsdatazrh (285 KB) | quality 11 | brotli (Dropbox) | safe Rust | 159647 | 1 | 222 |
+| lcet10.txt (426 KB) | quality 5 | **otf-compress** | safe Rust | 133997 | 31 | 481 |
+| lcet10.txt (426 KB) | quality 5 | brotli (Dropbox) | safe Rust | 133997 | 33 | 529 |
+| lcet10.txt (426 KB) | quality 11 | Google brotli | C | 113416 | 1 | 438 |
+| lcet10.txt (426 KB) | quality 11 | **otf-compress** | safe Rust | 113445 | 1 | 464 |
+| lcet10.txt (426 KB) | quality 11 | brotli (Dropbox) | safe Rust | 113445 | 1 | 442 |
+| plrabn12.txt (481 KB) | quality 5 | Google brotli | C | 186038 | 35 | 416 |
+| plrabn12.txt (481 KB) | quality 5 | **otf-compress** | safe Rust | 186038 | 25 | 398 |
+| plrabn12.txt (481 KB) | quality 5 | brotli (Dropbox) | safe Rust | 186038 | 26 | 444 |
+| plrabn12.txt (481 KB) | quality 11 | Google brotli | C | 163267 | 1 | 395 |
+| plrabn12.txt (481 KB) | quality 11 | **otf-compress** | safe Rust | 163158 | 1 | 386 |
+| plrabn12.txt (481 KB) | quality 11 | brotli (Dropbox) | safe Rust | 163158 | 1 | 406 |
+| mapsdatazrh (285 KB) | quality 5 | Google brotli | C | 167912 | 60 | 312 |
+| mapsdatazrh (285 KB) | quality 5 | **otf-compress** | safe Rust | 167913 | 36 | 314 |
+| mapsdatazrh (285 KB) | quality 5 | brotli (Dropbox) | safe Rust | 167913 | 36 | 287 |
+| mapsdatazrh (285 KB) | quality 11 | Google brotli | C | 159339 | 1 | 213 |
+| mapsdatazrh (285 KB) | quality 11 | **otf-compress** | safe Rust | 159647 | 1 | 219 |
+| mapsdatazrh (285 KB) | quality 11 | brotli (Dropbox) | safe Rust | 159647 | 1 | 232 |
+| card, PNG rows (3024 KB) | quality 5 | Google brotli | C | 104811 | 202 | 2247 |
+| card, PNG rows (3024 KB) | quality 5 | **otf-compress** | safe Rust | 106217 | 131 | 2862 |
+| card, PNG rows (3024 KB) | quality 5 | brotli (Dropbox) | safe Rust | 106217 | 126 | 2683 |
+| photo, PNG rows (1573 KB) | quality 5 | Google brotli | C | 617526 | 34 | 397 |
+| photo, PNG rows (1573 KB) | quality 5 | **otf-compress** | safe Rust | 636056 | 19 | 400 |
+| photo, PNG rows (1573 KB) | quality 5 | brotli (Dropbox) | safe Rust | 636056 | 18 | 423 |
+| screenshot, PNG rows (12382 KB) | quality 5 | Google brotli | C | 145325 | 344 | 2608 |
+| screenshot, PNG rows (12382 KB) | quality 5 | **otf-compress** | safe Rust | 145346 | 158 | 6580 |
+| screenshot, PNG rows (12382 KB) | quality 5 | brotli (Dropbox) | safe Rust | 145346 | 153 | 5348 |
 
 ### Snappy (raw)
 

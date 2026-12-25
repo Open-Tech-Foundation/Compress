@@ -38,7 +38,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and context tables are generated from the RFC's text
   (`scripts/gen-brotli-tables.py`) and tested against it. The decoder gives the
   same answer as Dropbox's, now a test reference only, on Google's vectors, on
-  the corpus and on 60,000 damaged streams.
+  the corpus and on 60,000 damaged streams. It decodes at 0.88–1.23 times the
+  speed of Dropbox's, median 0.95: faster on flat images, up to 12% slower on
+  text ([docs/BENCHMARKS.md](docs/BENCHMARKS.md)).
 - Brotli errors now say what is wrong with a stream, and one that ends early is
   `Truncated` only if nothing before that was invalid. A meta-block that would
   pass the output limit is refused at its header. The window held is now

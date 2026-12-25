@@ -1178,8 +1178,20 @@ impl Core {
     /// Decode commands, from wherever in one `state` says, until the input
     /// or the room gets short or something comes up that the careful steps
     /// are for. Returns whether it did anything.
-    #[inline(never)]
     fn fast(&mut self) -> Result<bool> {
+        match (self.plain, self.ring_end < usize::MAX) {
+            (true, true) => self.fast_in::<true, true>(),
+            (true, false) => self.fast_in::<true, false>(),
+            (false, true) => self.fast_in::<false, true>(),
+            (false, false) => self.fast_in::<false, false>(),
+        }
+    }
+
+    /// [`Core::fast`], compiled apart for one literal tree or several, and
+    /// for a ring or output that never closes: what the loop does not need
+    /// then takes up no registers.
+    #[inline(never)]
+    fn fast_in<const PLAIN: bool, const RING: bool>(&mut self) -> Result<bool> {
         let Some(last_input) = self.reader.data.len().checked_sub(FAST_INPUT) else {
             return Ok(false);
         };
@@ -1207,7 +1219,7 @@ impl Core {
         let distance_cells = self.fused_distances.as_slice();
         let [mut literals_left, mut commands_left, mut distances_left] =
             [0, 1, 2].map(|kind: usize| self.blocks.get(kind).map_or(0, |b| b.left));
-        let (plain, postfix_bits) = (self.plain, self.postfix_bits);
+        let postfix_bits = self.postfix_bits;
         let (window, ring_end) = (self.window, self.ring_end);
         let input = self.reader.data.as_slice();
         let (mut next, mut bits, mut count) =
@@ -1326,7 +1338,7 @@ impl Core {
                 insert -= run;
                 literals_left -= run;
                 let stop = at + run;
-                if plain {
+                if PLAIN {
                     while at < stop {
                         if count < MAX_BITS {
                             refill!();
@@ -1426,7 +1438,7 @@ impl Core {
                 if copy + SLACK > end - at {
                     break (State::Copy(back), None);
                 }
-                if back <= at {
+                if !RING || back <= at {
                     copy_wide(out, at - back, at, copy);
                 } else {
                     let from = at + (ring_end - back);

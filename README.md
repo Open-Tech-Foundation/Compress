@@ -99,7 +99,7 @@ stream. The full tables, across seven inputs, are in
 | --- | --- | --- | --- |
 | Zstandard, level 3 | 145,749 B · 65 / 581 | libzstd: 141,024 B · 198 / 1,073 | `ruzstd`: decode only · — / 228 |
 | zlib, level 6 | 144,044 B · 44 / 625 | zlib: 144,904 B · 27 / 304 | `miniz_oxide`: 144,914 B · 26 / 372; `zlib-rs`¹: 145,651 B · 60 / 769 |
-| Brotli, quality 5 | 133,997 B · 31 / 521 | Google: 133,991 B · 41 / 503 | Dropbox (which ours wraps): same as ours |
+| Brotli, quality 5 | 133,997 B · 31 / 481 | Google: 133,991 B · 41 / 503 | Dropbox (whose encoder ours wraps): 133,997 B · 33 / 529 |
 | LZW (TIFF) | 218,261 B · 98 / 368 | — | `weezl`: 218,379 B · 66 / 181 |
 | Snappy | 231,733 B · 350 / 965 | — (ours is byte for byte libsnappy 1.2's, portable build) | `snap`¹: 234,661 B · 410 / 1,289 |
 | LZ4, level 1 | 233,213 B · 289 / 2,207 | liblz4: 233,213 B · 458 / 3,649 (the same bytes) | `lz4_flex`: 233,284 B · 340 / 2,018 |
